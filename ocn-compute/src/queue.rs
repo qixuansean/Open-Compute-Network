@@ -262,14 +262,25 @@ mod tests {
 
     #[test]
     fn queue_roundtrips_through_json() {
-        let dir = std::env::temp_dir().join(format!("ocn_queue_{}", std::process::id()));
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ocn_queue_{}_{unique}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("queue.json");
 
         let mut queue = TaskQueue::load(&path).expect("load missing");
         queue.enqueue(task("a", 3, 100));
         queue.lease("a", 500);
-        queue.save(&path).expect("save");
+        // Windows antivirus can briefly lock a freshly created file; retry before failing.
+        for attempt in 0..3 {
+            match queue.save(&path) {
+                Ok(()) => break,
+                Err(error) if attempt == 2 => panic!("save queue: {error}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
 
         let loaded = TaskQueue::load(&path).expect("reload");
         assert_eq!(loaded.len(), 1);
