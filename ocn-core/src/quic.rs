@@ -301,18 +301,44 @@ impl Transport for QuicTransport {
 
                                                             // Verify challenge and auth proof
                                                             let mut store = challenge_store.lock().await;
-                                                            let auth_success = store.check_and_consume(&server_challenge, &client_node_id, &exporter_binding).is_ok() && auth_proof == expected_proof;
+                                                            let challenge_result = store.check_and_consume(&server_challenge, &client_node_id, &exporter_binding);
+                                                            let (auth_success, auth_error_code, auth_message) = match challenge_result {
+                                                                Ok(()) if auth_proof == expected_proof => (
+                                                                    true,
+                                                                    crate::messages::auth_error::NONE,
+                                                                    "Authenticated successfully".to_string(),
+                                                                ),
+                                                                Ok(()) => (
+                                                                    false,
+                                                                    crate::messages::auth_error::PROOF_MISMATCH,
+                                                                    "Authentication failed: invalid auth proof".to_string(),
+                                                                ),
+                                                                Err(error) => (
+                                                                    false,
+                                                                    crate::messages::auth_error::INVALID_CHALLENGE,
+                                                                    format!("Authentication failed: {error}"),
+                                                                ),
+                                                            };
+                                                            drop(store);
 
-                                                            // Send AuthResult (MsgType 4)
+                                                            // Send AuthResult (MsgType 4): success:bool + error_code:u8 + message:string
                                                             if let Ok(mut s_res) = connection.open_bi().await.map(|s| s.0) {
                                                                 let mut res_payload = Vec::new();
                                                                 crate::proto::encode::write_bool(&mut res_payload, auth_success);
-                                                                crate::proto::encode::write_string(&mut res_payload, if auth_success { "Authenticated successfully" } else { "Authentication failed: invalid proof or challenge" }).unwrap();
+                                                                res_payload.push(auth_error_code);
+                                                                crate::proto::encode::write_string(&mut res_payload, &auth_message).unwrap();
 
                                                                 let res_header = FixedHeader::new(4, res_payload.len() as u32);
                                                                 let _ = s_res.write_all(&res_header.encode()).await;
                                                                 let _ = s_res.write_all(&res_payload).await;
                                                                 let _ = s_res.finish();
+                                                            }
+
+                                                            // A rejected peer must be able to read the
+                                                            // machine-readable result before dropping the last
+                                                            // connection handle tears the connection down.
+                                                            if !auth_success {
+                                                                let _ = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
                                                             }
 
                                                             if auth_success {
@@ -456,10 +482,19 @@ impl Transport for QuicTransport {
 
         let mut res_offset = 0;
         let success = crate::proto::encode::read_bool(&res_payload, &mut res_offset)?;
+        if res_offset >= res_payload.len() {
+            anyhow::bail!("malformed AuthResult: missing error code");
+        }
+        let error_code = res_payload[res_offset];
+        res_offset += 1;
         let msg = crate::proto::encode::read_string(&res_payload, &mut res_offset)?;
 
-        if !success {
-            anyhow::bail!("Authentication rejected by server: {}", msg);
+        if !success || error_code != crate::messages::auth_error::NONE {
+            anyhow::bail!(
+                "Authentication rejected by server (code {}): {}",
+                error_code,
+                msg
+            );
         }
 
         state = ConnectionState::Authenticated;

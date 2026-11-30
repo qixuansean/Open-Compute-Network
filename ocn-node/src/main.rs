@@ -211,15 +211,17 @@ async fn main() -> anyhow::Result<()> {
                     OCNMsgType::AuthResponse { success, message } => {
                         if !success {
                             error!("Authentication rejected by peer: {}", message);
-                            return Ok(());
+                            anyhow::bail!("authentication rejected by peer: {}", message);
                         }
                         println!("Authentication accepted: {}", message);
                     }
                     _ => {
                         error!("Unexpected auth response");
-                        return Ok(());
+                        anyhow::bail!("unexpected auth response from peer");
                     }
                 }
+            } else {
+                anyhow::bail!("peer closed the connection before an auth response");
             }
 
             // --- Echo Test ---
@@ -293,6 +295,11 @@ async fn main() -> anyhow::Result<()> {
             println!("Throughput Test Completed: Transferred {} bytes in {:?}, Bandwidth: {:.2} Mbps", total_bytes, throughput_duration, mbps);
 
             println!("All Phase 2.0 tests completed successfully!");
+        } else {
+            anyhow::bail!(
+                "could not establish an authenticated connection to peer at {}",
+                peer_addr
+            );
         }
     } else {
         loop {

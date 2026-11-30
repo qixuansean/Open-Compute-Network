@@ -35,6 +35,18 @@ pub struct AuthResultPayload {
     pub message: String,
 }
 
+/// Machine-readable AuthResult error codes (B-3).
+///
+/// Wire layout of AuthResult: `success: bool` + `error_code: u8` + `message: string`.
+pub mod auth_error {
+    /// Authentication succeeded; no error.
+    pub const NONE: u8 = 0;
+    /// Challenge missing, already consumed, expired, or bound to another peer/session.
+    pub const INVALID_CHALLENGE: u8 = 1;
+    /// Challenge was valid but the HMAC auth proof did not match.
+    pub const PROOF_MISMATCH: u8 = 4;
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeInfoPayload {
     pub node_id: String,

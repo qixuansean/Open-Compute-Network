@@ -11,7 +11,7 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | Milestone | Status | Notes |
 |---|---|---|
 | B-2 — identity authentication (AuthChallenge v2, pairing store, TLS exporter binding) | **CLOSED** | Implemented; authentication code was not modified in MS-Real-Device |
-| B-3 — machine-readable auth error codes / node exit code | **PAUSED** | Two intentionally RED tests still fail by design |
+| B-3 — machine-readable auth error codes / node exit code | **CLOSED** | `AuthResult` = success + error code + message; CLI exits non-zero on auth failure |
 | MS-Compute-Loopback | **COMPLETE** | 7/7 real-QUIC loopback tests pass |
 | Same-connection concurrency | **IMPLEMENTED** | Bounded spawn-per-stream + single-flight dedup; 7/7 new regression tests pass, see §7 |
 | MS-Resource-Isolation | **IMPLEMENTED** | Three admission layers (connection/node/global), shared per-node buckets, RAII permits; see §7.10 |
@@ -158,9 +158,10 @@ Runbook: see the real-device section of [README.md](README.md).
   captured as `warmup_ms`.
 - The server's deduplication cache has a 300 s TTL and is keyed by task id. The client uses
   a per-run timestamp prefix so separate runs do not accidentally hit old cache entries.
-- B-3 remains paused; the following tests fail intentionally:
-  `red_b3_auth_result_carries_nonzero_error_code` and
-  `red_b3_binary_exits_nonzero_after_auth_failure`.
+- B-3 is closed: `AuthResult` is `success:bool + error_code:u8 + message:string`
+  (0 = none, 1 = invalid/expired/replayed challenge, 4 = proof mismatch). The server keeps
+  a rejected connection alive for at most 5 s so the peer can read the result. The CLI
+  exits non-zero when the B-2 connection or the peer authentication fails.
 
 ## 7. Same-connection concurrency: root cause, fix, and measurement
 
@@ -451,6 +452,21 @@ the minimum request timeout is 1 s, so no payload deterministically outlives its
 without injecting a slow executor.
 
 ## 8. Change log
+
+### 2026-11-30 — B-3 auth error codes and CLI exit codes
+
+- `ocn-core/src/messages.rs`: documented `auth_error` codes (0 = none, 1 = invalid
+  challenge, 4 = proof mismatch).
+- `ocn-core/src/quic.rs`: server `AuthResult` payload is now
+  `success:bool + error_code:u8 + message:string`; the client parses the code and fails
+  with `Authentication rejected by server (code N): ...`. A rejected connection stays open
+  for at most 5 s so the peer can read the result.
+- `ocn-node/src/main.rs`: connection failure, auth rejection and missing/unexpected auth
+  responses now return an error (process exit code 1) instead of `Ok(())`.
+- `red_b3_auth_result_carries_nonzero_error_code` and
+  `red_b3_binary_exits_nonzero_after_auth_failure` pass without skips. Full workspace
+  suite passes.
+- B-2 handshake, TLS pinning, message types and framing unchanged. No Git writes.
 
 ### 2026-11-30 — MS-Resource-Isolation
 

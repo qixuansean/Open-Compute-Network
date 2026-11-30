@@ -11,7 +11,7 @@ additional status reports; update that file instead.
 | Item | State |
 |---|---|
 | B-2 identity authentication | **CLOSED** (implemented, unchanged) |
-| B-3 auth error codes / exit codes | **PAUSED** |
+| B-3 auth error codes / exit codes | **CLOSED** — AuthResult carries a non-zero error code; the CLI exits non-zero on auth failure |
 | MS-Compute-Loopback | **COMPLETE** — 7/7 real-QUIC loopback tests pass |
 | MS-Real-Device | **IN PROGRESS** — server/client startup flow verified on one host; dual-device run pending a second Windows PC |
 
@@ -109,10 +109,14 @@ Remove the rule after testing if the port is not needed permanently.
 | `invalid` | Wrong input hash; server must reject with `INVALID_TASK` |
 | `timeout` | Incomplete frame plus bounded read; follow-up task proves recovery |
 
-> Note: each task stream now runs in its own server task, bounded by an in-flight admission
-> limit (default: available CPUs). Before the 2026-11-27 fix the accept loop awaited each
-> stream, so the 8 `concurrent` tasks queued and a stalled stream could delay its siblings
-> by up to the 15 s request timeout. Measurements and remaining limits are in §7 of
+> Note: each task stream now runs in its own server task, bounded by three admission
+> layers: a global limit (default: available CPUs), a per-connection limit (default: 8)
+> and a per-node limit (default: `max(global, 8)`) shared by every connection of the same
+> authenticated node. A stream at capacity waits for a permit instead of being failed or
+> reset, so the eight-way `concurrent` scenario and its latency evidence stay valid.
+> Before the 2026-11-27 fix the accept loop awaited each stream, so the 8 `concurrent`
+> tasks queued and a stalled stream could delay its siblings by up to the 15 s request
+> timeout. Measurements and remaining limits are in §7 of
 > [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 The client records:
@@ -134,10 +138,8 @@ Always set `--label` so evidence can never be mistaken for a different test type
 # timeout, interrupted stream, concurrent tasks)
 cargo test -p ocn-compute --test quic_loopback
 
-# Entire workspace. The two B-3 RED tests are intentionally failing while B-3 is paused.
-cargo test --workspace -- `
-  --skip red_b3_auth_result_carries_nonzero_error_code `
-  --skip red_b3_binary_exits_nonzero_after_auth_failure
+# Entire workspace, including the B-3 auth error code and CLI exit code tests.
+cargo test --workspace
 ```
 
 ## Repository layout
