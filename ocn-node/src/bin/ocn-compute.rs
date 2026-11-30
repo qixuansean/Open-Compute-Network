@@ -1410,7 +1410,7 @@ async fn run_drain(args: DrainArgs) -> anyhow::Result<()> {
             queue.complete(&task.task_id);
             completed += 1;
         } else {
-            let state = queue.fail(&task.task_id);
+            let state = queue.fail(&task.task_id, now_ms());
             failed_attempts += 1;
             println!(
                 "OCN_QUEUE_RETRY task_id={} state={:?} attempts={}",

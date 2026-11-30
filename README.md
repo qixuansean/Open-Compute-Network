@@ -168,8 +168,8 @@ deterministic outputs; AI or physics workloads need explicit acceptance rules in
 `ocn-compute server` advertises a heartbeat on UDP multicast `239.255.42.99:53530` every
 5 s and records peers in `<identity-dir>/registry.json`. A peer silent for 15 s is marked
 offline. Each heartbeat carries the node id, certificate fingerprint, capabilities
-(`workload:batch_hash`) and a best-effort resource snapshot (CPU cores, total/available
-memory; CPU load and GPU presence stay `null` until measured).
+(`workload:batch_hash`) and a best-effort resource snapshot (CPU cores, CPU load,
+total/available memory; GPU presence stays `null` until a probe exists).
 
 Heartbeats are **unauthenticated LAN advertisements**. They are discovery and scheduling
 hints, not a trust store: the fingerprint in a heartbeat is not proof of identity. Trust
@@ -207,8 +207,10 @@ the next ready task, discovers a paired node, executes it and records the outcom
 
 Ordering is higher priority first, then older `created_unix_ms`, then task id. A lease hides
 a task until it expires (`--lease-secs`, default 60), so a crashed worker cannot strand it.
-Failures increment `attempts` and retry until `max_attempts` (3); there is no backoff yet.
-Drain is sequential, and the worker identity directory must already contain `peers.json`.
+Failures increment `attempts` and retry until `max_attempts` (3) with exponential backoff
+(2 s, 4 s, 8 s, ... capped at 60 s); a task waiting for its backoff is left pending for a
+later `drain`. Drain is sequential, and the worker identity directory must already contain
+`peers.json`.
 
 ## Scenarios and recorded metrics
 

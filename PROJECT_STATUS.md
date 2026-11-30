@@ -20,7 +20,7 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Node-Management | **IN PROGRESS** | Pairing persistence (`peers.json`) implemented; registry, heartbeat, resource monitor and reputation pending |
 | MS-Offloadable-Workload | **IN PROGRESS** | Wire v2 `task_kind` + dispatch; only `batch_hash` implemented, unknown kinds rejected |
 | MS-Compute-Fabric | **IMPLEMENTED (registry/heartbeat/discovery/ranking)** | Heartbeat, registry, offline detection, client discovery, candidate ranking and failover verified on one host; queue and preemption pending |
-| MS-Task-Queue | **PARTIAL** | Persistent priority queue, leases, retries and the `drain` scheduling loop verified; backoff, concurrency and server-side queue pending |
+| MS-Task-Queue | **PARTIAL** | Persistent priority queue, leases, exponential backoff and the `drain` loop verified; concurrent workers and server-side queue pending |
 
 ## 2. MS-Real-Device deliverables
 
@@ -489,6 +489,17 @@ the minimum request timeout is 1 s, so no payload deterministically outlives its
 without injecting a slow executor.
 
 ## 8. Change log
+
+### 2026-11-30 — Queue backoff and CPU-load-aware ranking
+
+- `ocn-compute/src/queue.rs`: failed attempts now set `available_at_unix_ms` with
+  exponential backoff (2 s, 4 s, 8 s, ... capped at 60 s); `next_ready` respects it.
+- `ocn-core/src/fabric.rs`: CPU load is measured from `GetSystemTimes` deltas on Windows
+  and `/proc/stat` on Linux/Android; `peer_score` applies a load factor (unknown load is
+  treated as 75 %, not idle).
+- Verified: a failed task skipped an immediate drain and retried after the backoff; two
+  nodes reported `cpu_load_pct` in `registry.json`.
+- Concurrent drain workers and a server-side queue are still pending.
 
 ### 2026-11-30 — MS-Task-Queue: persistent queue and drain loop
 

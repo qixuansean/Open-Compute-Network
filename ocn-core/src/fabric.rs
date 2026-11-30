@@ -111,13 +111,93 @@ impl ResourceSnapshot {
         let (memory_total_mb, memory_available_mb) = memory_mb().unwrap_or((0, 0));
         Self {
             cpu_cores,
-            cpu_load_pct: None,
+            cpu_load_pct: cpu_load_pct(),
             memory_total_mb,
             memory_available_mb,
             gpu_present: None,
             captured_unix_ms: unix_ms(),
         }
     }
+}
+
+#[cfg(windows)]
+fn cpu_load_pct() -> Option<u8> {
+    use std::sync::Mutex;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        fn value(self) -> u64 {
+            (u64::from(self.high) << 32) | u64::from(self.low)
+        }
+    }
+
+    unsafe extern "system" {
+        fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    }
+
+    static LAST: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+    let mut idle = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    let idle = idle.value();
+    let total = kernel.value().saturating_add(user.value());
+
+    let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let load = match *last {
+        Some((previous_idle, previous_total)) if total > previous_total => {
+            let total_delta = total - previous_total;
+            let idle_delta = idle.saturating_sub(previous_idle);
+            let busy = total_delta.saturating_sub(idle_delta);
+            Some(((busy.saturating_mul(100) / total_delta).min(100)) as u8)
+        }
+        _ => None,
+    };
+    *last = Some((idle, total));
+    load
+}
+
+#[cfg(not(windows))]
+fn cpu_load_pct() -> Option<u8> {
+    use std::sync::Mutex;
+
+    static LAST: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let line = stat.lines().next()?;
+    let values: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|value| value.parse::<u64>().ok())
+        .collect();
+    if values.len() < 4 {
+        return None;
+    }
+    let idle = values[3].saturating_add(values.get(4).copied().unwrap_or(0));
+    let total: u64 = values.iter().sum();
+
+    let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let load = match *last {
+        Some((previous_idle, previous_total)) if total > previous_total => {
+            let total_delta = total - previous_total;
+            let idle_delta = idle.saturating_sub(previous_idle);
+            let busy = total_delta.saturating_sub(idle_delta);
+            Some(((busy.saturating_mul(100) / total_delta).min(100)) as u8)
+        }
+        _ => None,
+    };
+    *last = Some((idle, total));
+    load
 }
 
 #[cfg(windows)]
@@ -294,11 +374,17 @@ fn unix_ms() -> u64 {
 }
 
 /// Coarse ranking score used by the client when several paired nodes are online.
-/// Available memory dominates; CPU cores break ties.
+/// Available memory and cores dominate; an unknown load is treated as a mild 75 % factor
+/// rather than as idle.
 pub fn peer_score(resources: &ResourceSnapshot) -> u64 {
-    resources
+    let base = resources
         .memory_available_mb
-        .saturating_add(u64::from(resources.cpu_cores) * 64)
+        .saturating_add(u64::from(resources.cpu_cores) * 64);
+    let factor = match resources.cpu_load_pct {
+        Some(load) => u64::from(100u8.saturating_sub(load)),
+        None => 75,
+    };
+    base.saturating_mul(factor) / 100
 }
 
 #[cfg(test)]
@@ -403,6 +489,21 @@ mod tests {
             ..ResourceSnapshot::default()
         };
         assert!(peer_score(&large) > peer_score(&small));
+    }
+
+    #[test]
+    fn peer_score_penalises_cpu_load() {
+        let idle = ResourceSnapshot {
+            cpu_cores: 4,
+            memory_available_mb: 4_096,
+            cpu_load_pct: Some(10),
+            ..ResourceSnapshot::default()
+        };
+        let busy = ResourceSnapshot {
+            cpu_load_pct: Some(90),
+            ..idle.clone()
+        };
+        assert!(peer_score(&idle) > peer_score(&busy));
     }
 
     #[test]

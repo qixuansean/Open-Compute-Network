@@ -32,6 +32,9 @@ pub struct QueuedTask {
     pub max_attempts: u32,
     pub created_unix_ms: u64,
     pub leased_until_unix_ms: Option<u64>,
+    /// Earliest time the task may run again after a failed attempt (retry backoff).
+    #[serde(default)]
+    pub available_at_unix_ms: u64,
     pub state: QueueState,
 }
 
@@ -55,11 +58,15 @@ impl QueuedTask {
             max_attempts: 3,
             created_unix_ms,
             leased_until_unix_ms: None,
+            available_at_unix_ms: 0,
             state: QueueState::Pending,
         }
     }
 
     fn is_ready(&self, now_unix_ms: u64) -> bool {
+        if now_unix_ms < self.available_at_unix_ms {
+            return false;
+        }
         match self.state {
             QueueState::Pending => true,
             QueueState::Leased => self
@@ -152,16 +159,18 @@ impl TaskQueue {
         }
     }
 
-    /// Record a failed attempt. The task becomes pending again until `max_attempts`.
-    pub fn fail(&mut self, task_id: &str) -> Option<QueueState> {
+    /// Record a failed attempt. The task becomes pending again (with exponential backoff)
+    /// until `max_attempts`.
+    pub fn fail(&mut self, task_id: &str, now_unix_ms: u64) -> Option<QueueState> {
         let task = self.tasks.iter_mut().find(|task| task.task_id == task_id)?;
         task.attempts = task.attempts.saturating_add(1);
         task.leased_until_unix_ms = None;
-        task.state = if task.attempts >= task.max_attempts {
-            QueueState::Failed
+        if task.attempts >= task.max_attempts {
+            task.state = QueueState::Failed;
         } else {
-            QueueState::Pending
-        };
+            task.state = QueueState::Pending;
+            task.available_at_unix_ms = now_unix_ms.saturating_add(backoff_ms(task.attempts));
+        }
         Some(task.state)
     }
 
@@ -183,6 +192,12 @@ impl TaskQueue {
     pub fn is_empty(&self) -> bool {
         self.tasks.is_empty()
     }
+}
+
+/// Exponential retry backoff: 2 s, 4 s, 8 s, ... capped at 60 s.
+fn backoff_ms(attempts: u32) -> u64 {
+    let shift = attempts.min(6);
+    1_000u64.saturating_mul(1u64 << shift).min(60_000)
 }
 
 #[cfg(test)]
@@ -223,9 +238,18 @@ mod tests {
         entry.max_attempts = 2;
         queue.enqueue(entry);
 
-        assert_eq!(queue.fail("retry"), Some(QueueState::Pending));
-        assert_eq!(queue.fail("retry"), Some(QueueState::Failed));
+        assert_eq!(queue.fail("retry", 0), Some(QueueState::Pending));
+        assert!(queue.next_ready(0).is_none(), "backoff must delay the retry");
+        assert_eq!(queue.fail("retry", 10_000), Some(QueueState::Failed));
         assert!(queue.next_ready(10_000).is_none());
+    }
+
+    #[test]
+    fn backoff_grows_and_is_capped() {
+        assert_eq!(backoff_ms(1), 2_000);
+        assert_eq!(backoff_ms(2), 4_000);
+        assert_eq!(backoff_ms(3), 8_000);
+        assert_eq!(backoff_ms(20), 60_000);
     }
 
     #[test]
