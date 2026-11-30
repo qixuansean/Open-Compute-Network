@@ -17,6 +17,7 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Resource-Isolation | **IMPLEMENTED** | Three admission layers (connection/node/global), shared per-node buckets, RAII permits; see §7.10 |
 | MS-Real-Device | **IN PROGRESS** | Windows + Android cross-device run verified (§5.1); two-Windows acceptance still pending |
 | MS-Android-Node | **PARTIAL** | arm64 node executes real tasks over QUIC; APK install blocked on the test device; Android→Windows direction unverified |
+| MS-Node-Management | **IN PROGRESS** | Pairing persistence (`peers.json`) implemented; registry, heartbeat, resource monitor and reputation pending |
 
 ## 2. MS-Real-Device deliverables
 
@@ -187,6 +188,8 @@ Runbook: see the real-device section of [README.md](README.md).
   them. Cross-device tests must use USB tethering or a network without client isolation.
 - Windows firewall must allow inbound UDP for the chosen port; when Windows is the client,
   replies arrive on an ephemeral port, so a port-9100 rule is not sufficient.
+- Trusted pairing records persist in `<identity-dir>/peers.json`. The client records the
+  server pair on every run; the pairing token and private keys are never written there.
 
 ## 7. Same-connection concurrency: root cause, fix, and measurement
 
@@ -477,6 +480,17 @@ the minimum request timeout is 1 s, so no payload deterministically outlives its
 without injecting a slow executor.
 
 ## 8. Change log
+
+### 2026-11-30 — MS-Node-Management: persistent pairing records
+
+- `ocn-core/src/identity.rs`: `PeerPairing` gains `load`, `save`, `add`, `remove` and
+  `peers`; malformed entries are dropped on load; `init_pairing_store` and
+  `save_pairing_store` manage the process-global store.
+- `ocn-node/src/bin/ocn-compute.rs`: server and client load `<identity-dir>/peers.json`;
+  the client records the out-of-band (node id, fingerprint) pair and persists it.
+- Verified locally: two consecutive client runs against a local server succeed, and the
+  file contains only node ids and fingerprints (no token).
+- Registry, heartbeat, resource monitor and reputation remain to be implemented.
 
 ### 2026-11-30 — MS-Android-Node (partial) and cross-device evidence
 

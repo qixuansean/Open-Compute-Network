@@ -26,6 +26,8 @@ additional status reports; update that file instead.
   are visible to other local processes.
 - Identity private keys stay in the identity directory (`%TEMP%\ocn_identities` by default
   or `--identity-dir`). Only the public certificate fingerprint is printed.
+- Trusted pairing records (node id + certificate fingerprint) persist in
+  `<identity-dir>/peers.json`. The pairing token and private keys never enter that file.
 - The server binds `127.0.0.1` by default. Binding a LAN address is explicit and intended
   only for a controlled private network. Do not expose the UDP port to the public internet.
 

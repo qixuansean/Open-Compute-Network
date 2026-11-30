@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ocn_compute::server::{TaskClient, TaskServer};
-use ocn_core::identity::{get_pairing_store, NodeIdentity};
+use ocn_core::identity::{get_pairing_store, init_pairing_store, save_pairing_store, NodeIdentity};
 use ocn_core::task_wire::{error_code, read_task_frame};
 use ocn_core::{
     platform_id, ConnectionState, QuicConnection, QuicTransport, TaskRequestFrame,
@@ -190,6 +190,8 @@ async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
         .unwrap_or_else(default_identity_dir);
     let identity = NodeIdentity::load_or_generate(&args.node_id, &identity_dir)
         .context("load or generate server identity")?;
+    let pairing_file = identity_dir.join("peers.json");
+    init_pairing_store(&pairing_file).context("load pairing store")?;
 
     let transport = QuicTransport::new(
         identity.clone(),
@@ -274,16 +276,19 @@ async fn run_client(args: ClientArgs) -> anyhow::Result<()> {
         .unwrap_or_else(default_identity_dir);
     let identity = NodeIdentity::load_or_generate(&args.node_id, &identity_dir)
         .context("load or generate client identity")?;
+    let pairing_file = identity_dir.join("peers.json");
+    init_pairing_store(&pairing_file).context("load pairing store")?;
 
     // Out-of-band trust anchor: only this exact (node_id, certificate fingerprint) pair
-    // is accepted for the server. B-2 will reject anything else.
+    // is accepted for the server. B-2 will reject anything else. The pair is persisted so
+    // later runs keep the trust record after a restart.
     {
-        let mut store = get_pairing_store().lock().expect("pairing store lock");
-        store.node_id_to_fingerprint.insert((
-            args.server_node_id.clone(),
-            args.server_fingerprint.clone(),
-        ));
+        let mut store = get_pairing_store()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.add(&args.server_node_id, &args.server_fingerprint);
     }
+    save_pairing_store(&pairing_file).context("save pairing store")?;
 
     let transport = QuicTransport::new(
         identity.clone(),
