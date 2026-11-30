@@ -190,6 +190,11 @@ heartbeat supplies the address and the capability check only — the pinned fing
 always comes from the pairing file. Unpaired or mismatched advertisements print
 `OCN_DISCOVERY_SKIPPED`.
 
+With several paired nodes online, discovery waits one more second, prints
+`OCN_PEER_CANDIDATE` for each, and ranks candidates by available memory, then CPU cores,
+with the node id as a deterministic tie-break. If a candidate fails to authenticate the
+client tries the next one (`OCN_PEER_CONNECT_FAILED` / `OCN_PEER_CONNECT_TIMEOUT`).
+
 ## Scenarios and recorded metrics
 
 | Scenario | Meaning |

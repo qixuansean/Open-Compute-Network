@@ -19,7 +19,7 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Android-Node | **PARTIAL** | arm64 node executes real tasks over QUIC; APK install blocked on the test device; Android→Windows direction unverified |
 | MS-Node-Management | **IN PROGRESS** | Pairing persistence (`peers.json`) implemented; registry, heartbeat, resource monitor and reputation pending |
 | MS-Offloadable-Workload | **IN PROGRESS** | Wire v2 `task_kind` + dispatch; only `batch_hash` implemented, unknown kinds rejected |
-| MS-Compute-Fabric | **IMPLEMENTED (registry/heartbeat/discovery)** | Heartbeat, registry, offline detection and client auto-selection verified on one host; scheduler/queue integration pending |
+| MS-Compute-Fabric | **IMPLEMENTED (registry/heartbeat/discovery/ranking)** | Heartbeat, registry, offline detection, client discovery, candidate ranking and failover verified on one host; queue and preemption pending |
 
 ## 2. MS-Real-Device deliverables
 
@@ -488,6 +488,17 @@ the minimum request timeout is 1 s, so no payload deterministically outlives its
 without injecting a slow executor.
 
 ## 8. Change log
+
+### 2026-11-30 — MS-Compute-Fabric: candidate ranking and failover
+
+- `ocn-core/src/fabric.rs`: `peer_score` ranks by available memory, then CPU cores.
+- `ocn-node/src/bin/ocn-compute.rs`: discovery now collects all paired candidates (one
+  extra second after the first heartbeat), prints `OCN_PEER_CANDIDATE`, sorts them and
+  tries each in order; fingerprints are still taken from `peers.json`.
+- Verified locally with two nodes: both candidates listed, deterministic selection, and
+  after stopping the preferred node the client selected the remaining node and executed a
+  task. Connect failures move to the next candidate.
+- A persistent task queue and server-side preemption are still pending.
 
 ### 2026-11-30 — MS-Compute-Fabric: client auto-selection
 

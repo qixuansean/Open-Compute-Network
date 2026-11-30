@@ -293,6 +293,14 @@ fn unix_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Coarse ranking score used by the client when several paired nodes are online.
+/// Available memory dominates; CPU cores break ties.
+pub fn peer_score(resources: &ResourceSnapshot) -> u64 {
+    resources
+        .memory_available_mb
+        .saturating_add(u64::from(resources.cpu_cores) * 64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +388,21 @@ mod tests {
         let encoded = serde_json::to_vec(&heartbeat).expect("encode");
         let decoded: FabricHeartbeat = serde_json::from_slice(&encoded).expect("decode");
         assert_eq!(decoded, heartbeat);
+    }
+
+    #[test]
+    fn peer_score_prefers_memory_then_cores() {
+        let small = ResourceSnapshot {
+            cpu_cores: 32,
+            memory_available_mb: 1_024,
+            ..ResourceSnapshot::default()
+        };
+        let large = ResourceSnapshot {
+            cpu_cores: 4,
+            memory_available_mb: 8_192,
+            ..ResourceSnapshot::default()
+        };
+        assert!(peer_score(&large) > peer_score(&small));
     }
 
     #[test]

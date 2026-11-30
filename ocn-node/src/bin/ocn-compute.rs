@@ -28,10 +28,10 @@ use ocn_compute::server::{TaskClient, TaskServer};
 use ocn_core::identity::{get_pairing_store, init_pairing_store, save_pairing_store, NodeIdentity};
 use ocn_core::task_wire::{error_code, read_task_frame};
 use ocn_core::{
-    open_fabric_socket, platform_id, recv_heartbeat, recv_heartbeat_from, send_heartbeat,
-    ConnectionState, FabricHeartbeat, NodeRecord, NodeRegistry, NodeStatus, QuicConnection,
-    QuicTransport, ResourceSnapshot, TaskRequestFrame, TaskResultFrame, Transport, FABRIC_GROUP,
-    FABRIC_PORT,
+    open_fabric_socket, peer_score, platform_id, recv_heartbeat, recv_heartbeat_from,
+    send_heartbeat, ConnectionState, FabricHeartbeat, NodeRecord, NodeRegistry, NodeStatus,
+    QuicConnection, QuicTransport, ResourceSnapshot, TaskRequestFrame, TaskResultFrame, Transport,
+    FABRIC_GROUP, FABRIC_PORT,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -380,21 +380,46 @@ async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
 
 /// Resolve the server endpoint: explicit out-of-band arguments, or fabric discovery
 /// restricted to nodes already present in the local pairing file.
-async fn resolve_server(args: &ClientArgs) -> anyhow::Result<(String, String, String)> {
+#[derive(Clone, Debug)]
+struct PeerCandidate {
+    node_id: String,
+    fingerprint: String,
+    addr: SocketAddr,
+    resources: ResourceSnapshot,
+}
+
+/// Resolve candidate endpoints: explicit out-of-band arguments, or fabric discovery
+/// restricted to nodes already present in the local pairing file.
+async fn resolve_candidates(args: &ClientArgs) -> anyhow::Result<Vec<PeerCandidate>> {
     match (
         &args.server,
         &args.server_node_id,
         &args.server_fingerprint,
     ) {
-        (Some(server), Some(node_id), Some(fingerprint)) => {
-            Ok((server.clone(), node_id.clone(), fingerprint.clone()))
-        }
+        (Some(server), Some(node_id), Some(fingerprint)) => Ok(vec![PeerCandidate {
+            node_id: node_id.clone(),
+            fingerprint: fingerprint.clone(),
+            addr: server
+                .parse::<SocketAddr>()
+                .with_context(|| format!("invalid --server address '{server}'"))?,
+            resources: ResourceSnapshot::default(),
+        }]),
         (None, None, None) => {
-            let (node_id, fingerprint, addr) =
-                discover_paired_peer(Duration::from_secs(args.discover_timeout_secs.max(1)))
-                    .await?;
-            println!("OCN_PEER_SELECTED node_id={} server={}", node_id, addr);
-            Ok((addr.to_string(), node_id, fingerprint))
+            let timeout = Duration::from_secs(args.discover_timeout_secs.max(1));
+            let candidates = discover_paired_peers(timeout).await?;
+            if candidates.is_empty() {
+                anyhow::bail!("no paired compute node advertised within the discovery timeout");
+            }
+            for candidate in &candidates {
+                println!(
+                    "OCN_PEER_CANDIDATE node_id={} server={} cpu_cores={} mem_available_mb={}",
+                    candidate.node_id,
+                    candidate.addr,
+                    candidate.resources.cpu_cores,
+                    candidate.resources.memory_available_mb
+                );
+            }
+            Ok(candidates)
         }
         _ => anyhow::bail!(
             "--server, --server-node-id and --server-fingerprint must be supplied together, or all omitted for discovery"
@@ -402,25 +427,36 @@ async fn resolve_server(args: &ClientArgs) -> anyhow::Result<(String, String, St
     }
 }
 
-/// Wait for a heartbeat from a paired node that advertises `workload:batch_hash`.
+/// Collect heartbeats from paired nodes that advertise `workload:batch_hash`.
 ///
 /// The fingerprint is taken from the pairing store, never from the unauthenticated
-/// heartbeat, so discovery cannot silently pin an attacker's certificate.
-async fn discover_paired_peer(timeout: Duration) -> anyhow::Result<(String, String, SocketAddr)> {
+/// heartbeat, so discovery cannot silently pin an attacker's certificate. Once one
+/// candidate is seen, discovery waits one more second for peers before ranking them.
+async fn discover_paired_peers(timeout: Duration) -> anyhow::Result<Vec<PeerCandidate>> {
     let socket = open_fabric_socket(FABRIC_PORT)
         .await
         .context("open fabric socket for discovery")?;
     let deadline = Instant::now() + timeout;
+    let mut candidates: std::collections::BTreeMap<String, PeerCandidate> =
+        std::collections::BTreeMap::new();
+    let mut settle_deadline: Option<Instant> = None;
+
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            anyhow::bail!("no paired compute node advertised within the discovery timeout");
+        let now = Instant::now();
+        let effective_deadline = settle_deadline.unwrap_or(deadline);
+        if now >= effective_deadline {
+            break;
         }
-        let received = tokio::time::timeout(remaining, recv_heartbeat_from(&socket)).await;
+        let remaining = effective_deadline.saturating_duration_since(now);
+        let received = tokio::time::timeout(
+            remaining.min(Duration::from_millis(500)),
+            recv_heartbeat_from(&socket),
+        )
+        .await;
         let (heartbeat, from) = match received {
             Ok(Ok(value)) => value,
             Ok(Err(_)) => continue,
-            Err(_) => anyhow::bail!("no paired compute node advertised within the discovery timeout"),
+            Err(_) => continue,
         };
         if !heartbeat
             .capabilities
@@ -438,7 +474,18 @@ async fn discover_paired_peer(timeout: Duration) -> anyhow::Result<(String, Stri
         match pairing {
             Some(true) => {
                 let addr = peer_address(&heartbeat, from);
-                return Ok((heartbeat.node_id, heartbeat.fingerprint, addr));
+                candidates.insert(
+                    heartbeat.node_id.clone(),
+                    PeerCandidate {
+                        node_id: heartbeat.node_id,
+                        fingerprint: heartbeat.fingerprint,
+                        addr,
+                        resources: heartbeat.resources,
+                    },
+                );
+                if settle_deadline.is_none() {
+                    settle_deadline = Some(Instant::now() + Duration::from_millis(1000));
+                }
             }
             Some(false) => eprintln!(
                 "OCN_DISCOVERY_SKIPPED node_id={} reason=fingerprint-mismatch",
@@ -450,6 +497,14 @@ async fn discover_paired_peer(timeout: Duration) -> anyhow::Result<(String, Stri
             ),
         }
     }
+
+    let mut ranked: Vec<PeerCandidate> = candidates.into_values().collect();
+    ranked.sort_by(|left, right| {
+        peer_score(&right.resources)
+            .cmp(&peer_score(&left.resources))
+            .then_with(|| left.node_id.cmp(&right.node_id))
+    });
+    Ok(ranked)
 }
 
 /// Prefer the advertised listen address unless it is unspecified; then use the datagram
@@ -472,44 +527,66 @@ async fn run_client(args: ClientArgs) -> anyhow::Result<()> {
     let pairing_file = identity_dir.join("peers.json");
     init_pairing_store(&pairing_file).context("load pairing store")?;
 
-    let (server, server_node_id, server_fingerprint) = resolve_server(&args).await?;
-    validate_fingerprint(&server_fingerprint)?;
+    let candidates = resolve_candidates(&args).await?;
+    for candidate in &candidates {
+        validate_fingerprint(&candidate.fingerprint)?;
+    }
 
-    // Out-of-band trust anchor: only this exact (node_id, certificate fingerprint) pair
-    // is accepted for the server. B-2 will reject anything else. The pair is persisted so
-    // later runs keep the trust record after a restart.
+    // Out-of-band trust anchor: only these exact (node_id, certificate fingerprint) pairs
+    // are accepted for the servers. B-2 rejects anything else.
     {
         let mut store = get_pairing_store()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        store.add(&server_node_id, &server_fingerprint);
+        for candidate in &candidates {
+            store.add(&candidate.node_id, &candidate.fingerprint);
+        }
     }
     save_pairing_store(&pairing_file).context("save pairing store")?;
 
-    let transport = QuicTransport::new(
-        identity.clone(),
-        Some(server_fingerprint.clone()),
-        token,
-        args.name,
-        platform_id(),
-        0,
-        vec![],
-    );
+    let mut established: Option<(PeerCandidate, Box<dyn ocn_core::ConnectionHandle>, f64)> = None;
+    for candidate in &candidates {
+        let transport = QuicTransport::new(
+            identity.clone(),
+            Some(candidate.fingerprint.clone()),
+            token.clone(),
+            args.name.clone(),
+            platform_id(),
+            0,
+            vec![],
+        );
+        let connect_start = Instant::now();
+        match tokio::time::timeout(
+            Duration::from_secs(args.connect_timeout_secs.max(1)),
+            transport.connect(&candidate.addr.to_string()),
+        )
+        .await
+        {
+            Ok(Ok(handle)) => {
+                established = Some((candidate.clone(), handle, elapsed_ms(connect_start)));
+                break;
+            }
+            Ok(Err(error)) => eprintln!(
+                "OCN_PEER_CONNECT_FAILED node_id={} error={error}",
+                candidate.node_id
+            ),
+            Err(_) => eprintln!("OCN_PEER_CONNECT_TIMEOUT node_id={}", candidate.node_id),
+        }
+    }
 
-    let connect_start = Instant::now();
-    let handle = tokio::time::timeout(
-        Duration::from_secs(args.connect_timeout_secs.max(1)),
-        transport.connect(&server),
-    )
-    .await
-    .context("timed out waiting for the B-2 authenticated connection")?
-    .context("connect and authenticate against server")?;
-    let connect_ms = elapsed_ms(connect_start);
-
+    let Some((selected, handle, connect_ms)) = established else {
+        anyhow::bail!(
+            "all {} discovered compute nodes failed to authenticate",
+            candidates.len()
+        );
+    };
     let connection = handle
         .as_quic()
         .ok_or_else(|| anyhow::anyhow!("transport did not return a QUIC connection"))?;
+    let server = selected.addr.to_string();
+    let server_node_id = selected.node_id.clone();
 
+    println!("OCN_PEER_SELECTED node_id={} server={}", server_node_id, server);
     println!(
         "OCN_CLIENT_CONNECTED server={} server_node_id={} client_node_id={} connect_ms={:.3}",
         server, server_node_id, args.node_id, connect_ms
