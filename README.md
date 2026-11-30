@@ -152,6 +152,17 @@ connect 24.6 ms, 3,408,040 B in 1000.5 ms (3.25 MiB/s). Evidence:
   Android client → Windows server is still untested.
 - Never expose port 9100 to the public internet; keep the token out of logs and history.
 
+## Workload protocol (wire v2)
+
+Task requests now carry `task_kind: u16` (1 = `batch_hash`). A server rejects a kind it
+does not implement with `UNSUPPORTED_TASK`; it never guesses what a payload means. Version 1
+request frames are still decoded as `batch_hash`, but a v1-only peer cannot talk to a v2
+node.
+
+This is the extension point for offloadable workloads: a new workload must define its own
+input validation and result-verification policy. Hash comparison is only valid for
+deterministic outputs; AI or physics workloads need explicit acceptance rules instead.
+
 ## Scenarios and recorded metrics
 
 | Scenario | Meaning |

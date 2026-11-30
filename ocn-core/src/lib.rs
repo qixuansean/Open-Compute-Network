@@ -21,9 +21,10 @@ pub use transport::{Transport, ConnectionHandle};
 pub use quic::{QuicTransport, QuicConnection, TaskExchange, TaskStream};
 pub use proto::{OCNPacket, OCNMsgType, MAX_PACKET_SIZE, generate_secure_nonce, generate_secure_nonce_128, FixedHeader, HEADER_SIZE, CONTROL_MAX_PAYLOAD_SIZE, DATA_MAX_PAYLOAD_SIZE, read_fixed_frame};
 pub use task_wire::{
-    TaskRequestFrame, TaskResultFrame, TaskWireError, TASK_WIRE_VERSION, TASK_MSG_REQUEST,
-    TASK_MSG_RESULT, TASK_MAX_ID_LEN, TASK_MAX_PAYLOAD_SIZE, TASK_MAX_FRAME_SIZE,
-    error_code as task_error_code,
+    TaskRequestFrame, TaskResultFrame, TaskWireError, TASK_WIRE_VERSION, TASK_WIRE_VERSION_V1,
+    TASK_MSG_REQUEST, TASK_MSG_RESULT, TASK_KIND_BATCH_HASH, TASK_MAX_ID_LEN,
+    TASK_MAX_PAYLOAD_SIZE, TASK_MAX_FRAME_SIZE, error_code as task_error_code,
+    decode_task_request,
 };
 pub use metrics::NodeMetrics;
 pub use discovery::{DiscoveryRecord, platform_id, start_multicast_listener, advertise_discovery, browse_discovery};

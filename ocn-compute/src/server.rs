@@ -33,6 +33,7 @@ use crate::task::{
     ExecutionResult, ResourceRequirements, TaskDescriptor, TaskStatus, TaskType,
     MAX_DEADLINE_OFFSET_MS,
 };
+use crate::workload::WorkloadKind;
 
 /// Server side handler for the OCN task wire protocol.
 pub struct TaskServer {
@@ -274,13 +275,8 @@ impl TaskServer {
     ) -> TaskResultFrame {
         let descriptor = match descriptor_from_request(request) {
             Ok(descriptor) => descriptor,
-            Err(error) => {
-                return TaskResultFrame::failure(
-                    request.task_id.clone(),
-                    &self.node_id,
-                    error_code::INVALID_TASK,
-                    error,
-                );
+            Err((code, error)) => {
+                return TaskResultFrame::failure(request.task_id.clone(), &self.node_id, code, error);
             }
         };
 
@@ -521,19 +517,37 @@ impl<'a> TaskClient<'a> {
     }
 }
 
-fn descriptor_from_request(request: &TaskRequestFrame) -> Result<TaskDescriptor, String> {
+fn descriptor_from_request(request: &TaskRequestFrame) -> Result<TaskDescriptor, (u32, String)> {
+    let workload = WorkloadKind::from_wire(request.task_kind);
+    let task_type = match workload {
+        WorkloadKind::BatchHash => TaskType::BatchHash,
+        WorkloadKind::Unknown(kind) => {
+            return Err((
+                error_code::UNSUPPORTED_TASK,
+                format!("unsupported workload kind {kind}"),
+            ));
+        }
+    };
     if !request.verify_input_hash() {
-        return Err("input hash does not match payload".to_string());
+        return Err((
+            error_code::INVALID_TASK,
+            "input hash does not match payload".to_string(),
+        ));
     }
 
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|error| format!("system clock before unix epoch: {error}"))?
+        .map_err(|error| {
+            (
+                error_code::INTERNAL,
+                format!("system clock before unix epoch: {error}"),
+            )
+        })?
         .as_millis() as u64;
 
     Ok(TaskDescriptor {
         task_id: request.task_id.clone(),
-        task_type: TaskType::BatchHash,
+        task_type,
         protocol_version: 1,
         input_hash: request.input_hash,
         payload: request.payload.clone(),

@@ -210,6 +210,24 @@ async fn quic_loopback_rejects_unknown_wire_version() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quic_loopback_rejects_unknown_workload_kind() {
+    let server_id = unique_node("srv-bad-kind");
+    let client_id = unique_node("cli-bad-kind");
+    let (addr, fingerprint, _server) = spawn_compute_server(&server_id).await;
+    let handle = connect_client(addr, &server_id, &fingerprint, &client_id).await;
+    let connection = handle.as_quic().expect("quic connection");
+
+    let request = TaskRequestFrame::new_with_kind("task-bad-kind", b"payload".to_vec(), 5_000, 4242);
+    let result = TaskClient::new(connection)
+        .execute(&request)
+        .await
+        .expect("server must answer with a structured error result");
+
+    assert!(!result.success);
+    assert_eq!(result.error_code, Some(error_code::UNSUPPORTED_TASK));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quic_loopback_duplicate_task_is_not_reexecuted() {
     let server_id = unique_node("srv-dup");
     let client_id = unique_node("cli-dup");

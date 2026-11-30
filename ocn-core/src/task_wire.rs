@@ -27,7 +27,13 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
 /// Version of the task exchange wire format.
-pub const TASK_WIRE_VERSION: u16 = 1;
+pub const TASK_WIRE_VERSION: u16 = 2;
+
+/// Previous wire version; still accepted when decoding requests (implies BatchHash).
+pub const TASK_WIRE_VERSION_V1: u16 = 1;
+
+/// Stable wire id of the BatchHash workload.
+pub const TASK_KIND_BATCH_HASH: u16 = 1;
 
 /// Explicit message id for a task request.
 pub const TASK_MSG_REQUEST: u16 = 1;
@@ -141,6 +147,8 @@ impl TaskWireError {
 pub struct TaskRequestFrame {
     /// Wire protocol version, always [`TASK_WIRE_VERSION`] for this implementation.
     pub wire_version: u16,
+    /// Stable workload id; v1 frames are decoded as [`TASK_KIND_BATCH_HASH`].
+    pub task_kind: u16,
     /// Message id, always [`TASK_MSG_REQUEST`].
     pub msg_id: u16,
     /// Caller supplied task id, stable across retries for deduplication.
@@ -154,11 +162,22 @@ pub struct TaskRequestFrame {
 }
 
 impl TaskRequestFrame {
-    /// Build a request, computing `input_hash` locally.
+    /// Build a BatchHash request, computing `input_hash` locally.
     pub fn new(task_id: impl Into<String>, payload: Vec<u8>, timeout_ms: u64) -> Self {
+        Self::new_with_kind(task_id, payload, timeout_ms, TASK_KIND_BATCH_HASH)
+    }
+
+    /// Build a request for an explicit workload kind, computing `input_hash` locally.
+    pub fn new_with_kind(
+        task_id: impl Into<String>,
+        payload: Vec<u8>,
+        timeout_ms: u64,
+        task_kind: u16,
+    ) -> Self {
         let input_hash = sha256(&payload);
         Self {
             wire_version: TASK_WIRE_VERSION,
+            task_kind,
             msg_id: TASK_MSG_REQUEST,
             task_id: task_id.into(),
             input_hash,
@@ -327,12 +346,45 @@ pub async fn write_task_frame<T: Serialize>(send: &mut SendStream, frame: &T) ->
     Ok(())
 }
 
-/// Read exactly one length-prefixed frame, bounded by `timeout`.
-pub async fn read_task_frame<T: DeserializeOwned>(
-    recv: &mut RecvStream,
-    timeout: Duration,
-) -> anyhow::Result<T> {
-    let body = tokio::time::timeout(timeout, async {
+/// Request frame layout from wire version 1 (no workload kind).
+#[derive(Deserialize)]
+struct TaskRequestFrameV1 {
+    wire_version: u16,
+    msg_id: u16,
+    task_id: String,
+    input_hash: [u8; 32],
+    timeout_ms: u64,
+    payload: Vec<u8>,
+}
+
+/// Decode a task request, accepting v1 frames as BatchHash for compatibility.
+pub fn decode_task_request(body: &[u8]) -> anyhow::Result<TaskRequestFrame> {
+    if body.len() < 2 {
+        anyhow::bail!("task request body is too short for a wire version");
+    }
+    let version = u16::from_le_bytes([body[0], body[1]]);
+    match version {
+        TASK_WIRE_VERSION_V1 => {
+            let v1: TaskRequestFrameV1 = bincode::deserialize(body)
+                .map_err(|e| anyhow::anyhow!("decode v1 task frame: {e}"))?;
+            Ok(TaskRequestFrame {
+                wire_version: TASK_WIRE_VERSION,
+                task_kind: TASK_KIND_BATCH_HASH,
+                msg_id: v1.msg_id,
+                task_id: v1.task_id,
+                input_hash: v1.input_hash,
+                timeout_ms: v1.timeout_ms,
+                payload: v1.payload,
+            })
+        }
+        // Unknown versions are decoded with the current layout so `validate` can return
+        // `BadVersion` with the task id intact instead of losing the whole frame.
+        _ => bincode::deserialize(body).map_err(|e| anyhow::anyhow!("decode task frame: {e}")),
+    }
+}
+
+async fn read_frame_body(recv: &mut RecvStream, timeout: Duration) -> anyhow::Result<Vec<u8>> {
+    tokio::time::timeout(timeout, async {
         let mut len_buf = [0u8; 4];
         recv.read_exact(&mut len_buf)
             .await
@@ -355,9 +407,25 @@ pub async fn read_task_frame<T: DeserializeOwned>(
         Ok::<Vec<u8>, anyhow::Error>(body)
     })
     .await
-    .map_err(|_| anyhow::anyhow!("timed out after {:?} waiting for task frame", timeout))??;
+    .map_err(|_| anyhow::anyhow!("timed out after {:?} waiting for task frame", timeout))?
+}
 
+/// Read exactly one length-prefixed frame, bounded by `timeout`.
+pub async fn read_task_frame<T: DeserializeOwned>(
+    recv: &mut RecvStream,
+    timeout: Duration,
+) -> anyhow::Result<T> {
+    let body = read_frame_body(recv, timeout).await?;
     bincode::deserialize(&body).map_err(|e| anyhow::anyhow!("decode task frame: {e}"))
+}
+
+/// Read one task request, decoding v1 and v2 frames.
+pub async fn read_task_request_frame(
+    recv: &mut RecvStream,
+    timeout: Duration,
+) -> anyhow::Result<TaskRequestFrame> {
+    let body = read_frame_body(recv, timeout).await?;
+    decode_task_request(&body)
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -379,6 +447,47 @@ mod tests {
         let encoded = bincode::serialize(&req).unwrap();
         let decoded: TaskRequestFrame = bincode::deserialize(&encoded).unwrap();
         assert_eq!(req, decoded);
+    }
+
+    #[test]
+    fn request_roundtrip_preserves_kind() {
+        let req = TaskRequestFrame::new_with_kind("task-kind", b"hello".to_vec(), 5_000, 7);
+        assert_eq!(req.task_kind, 7);
+        let encoded = bincode::serialize(&req).unwrap();
+        let decoded = decode_task_request(&encoded).unwrap();
+        assert_eq!(decoded.task_kind, 7);
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn v1_request_decodes_as_batch_hash() {
+        #[derive(Serialize)]
+        struct RequestV1 {
+            wire_version: u16,
+            msg_id: u16,
+            task_id: String,
+            input_hash: [u8; 32],
+            timeout_ms: u64,
+            payload: Vec<u8>,
+        }
+        let payload = b"legacy".to_vec();
+        let body = bincode::serialize(&RequestV1 {
+            wire_version: TASK_WIRE_VERSION_V1,
+            msg_id: TASK_MSG_REQUEST,
+            task_id: "legacy-task".to_string(),
+            input_hash: sha256(&payload),
+            timeout_ms: 5_000,
+            payload: payload.clone(),
+        })
+        .unwrap();
+
+        let decoded = decode_task_request(&body).unwrap();
+        assert_eq!(decoded.wire_version, TASK_WIRE_VERSION);
+        assert_eq!(decoded.task_kind, TASK_KIND_BATCH_HASH);
+        assert_eq!(decoded.task_id, "legacy-task");
+        assert_eq!(decoded.payload, payload);
+        assert!(decoded.verify_input_hash());
+        assert!(decoded.validate().is_ok());
     }
 
     #[test]

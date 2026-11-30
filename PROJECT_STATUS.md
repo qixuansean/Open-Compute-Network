@@ -18,6 +18,7 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Real-Device | **IN PROGRESS** | Windows + Android cross-device run verified (§5.1); two-Windows acceptance still pending |
 | MS-Android-Node | **PARTIAL** | arm64 node executes real tasks over QUIC; APK install blocked on the test device; Android→Windows direction unverified |
 | MS-Node-Management | **IN PROGRESS** | Pairing persistence (`peers.json`) implemented; registry, heartbeat, resource monitor and reputation pending |
+| MS-Offloadable-Workload | **IN PROGRESS** | Wire v2 `task_kind` + dispatch; only `batch_hash` implemented, unknown kinds rejected |
 
 ## 2. MS-Real-Device deliverables
 
@@ -190,6 +191,9 @@ Runbook: see the real-device section of [README.md](README.md).
   replies arrive on an ephemeral port, so a port-9100 rule is not sufficient.
 - Trusted pairing records persist in `<identity-dir>/peers.json`. The client records the
   server pair on every run; the pairing token and private keys are never written there.
+- Task wire version is now 2: requests carry `task_kind: u16`. v1 requests are decoded as
+  `batch_hash`; unknown kinds are rejected with `UNSUPPORTED_TASK`. v1-only peers cannot
+  connect to v2 nodes.
 
 ## 7. Same-connection concurrency: root cause, fix, and measurement
 
@@ -480,6 +484,18 @@ the minimum request timeout is 1 s, so no payload deterministically outlives its
 without injecting a slow executor.
 
 ## 8. Change log
+
+### 2026-11-30 — MS-Offloadable-Workload: task wire v2
+
+- `ocn-core/src/task_wire.rs`: `TASK_WIRE_VERSION` is 2; requests carry `task_kind: u16`
+  (`1 = batch_hash`). v1 request frames still decode as batch_hash; unknown versions keep
+  their version so `validate` returns `BadVersion` with the task id intact.
+- `ocn-compute/src/workload.rs`: `WorkloadKind` with stable wire ids; unsupported kinds are
+  rejected instead of guessed.
+- `ocn-compute/src/server.rs`: dispatch by workload kind; unknown kind maps to
+  `UNSUPPORTED_TASK` (9). BatchHash behaviour is unchanged.
+- Tests: v1 decode compatibility, kind roundtrip, unknown kind rejection, and the existing
+  loopback/concurrency suites all pass. No game-specific workload has been implemented yet.
 
 ### 2026-11-30 — MS-Node-Management: persistent pairing records
 

@@ -12,7 +12,7 @@ use crate::proto::{FixedHeader, CONTROL_MAX_PAYLOAD_SIZE, read_fixed_frame, gene
 use crate::transport::{Transport, ConnectionHandle};
 use crate::auth::{extract_tls_exporter_binding, derive_session_auth_key, compute_auth_proof, PendingChallengeStore};
 use crate::messages::ConnectionState;
-use crate::task_wire::{read_task_frame, write_task_frame, TaskRequestFrame, TaskResultFrame};
+use crate::task_wire::{read_task_frame, read_task_request_frame, write_task_frame, TaskRequestFrame, TaskResultFrame};
 
 pub struct QuicTransport {
     identity: NodeIdentity,
@@ -133,7 +133,7 @@ impl TaskStream {
         &mut self,
         timeout: Duration,
     ) -> anyhow::Result<TaskRequestFrame> {
-        read_task_frame(&mut self.recv, timeout).await
+        read_task_request_frame(&mut self.recv, timeout).await
     }
 
     /// Write the result back on this stream and finish the send half.
