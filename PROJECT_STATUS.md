@@ -20,6 +20,7 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Node-Management | **IN PROGRESS** | Pairing persistence (`peers.json`) implemented; registry, heartbeat, resource monitor and reputation pending |
 | MS-Offloadable-Workload | **IN PROGRESS** | Wire v2 `task_kind` + dispatch; only `batch_hash` implemented, unknown kinds rejected |
 | MS-Compute-Fabric | **IMPLEMENTED (registry/heartbeat/discovery/ranking)** | Heartbeat, registry, offline detection, client discovery, candidate ranking and failover verified on one host; queue and preemption pending |
+| MS-Task-Queue | **PARTIAL** | Persistent priority queue, leases, retries and the `drain` scheduling loop verified; backoff, concurrency and server-side queue pending |
 
 ## 2. MS-Real-Device deliverables
 
@@ -488,6 +489,18 @@ the minimum request timeout is 1 s, so no payload deterministically outlives its
 without injecting a slow executor.
 
 ## 8. Change log
+
+### 2026-11-30 — MS-Task-Queue: persistent queue and drain loop
+
+- `ocn-compute/src/queue.rs`: `TaskQueue` / `QueuedTask` with priority ordering
+  (priority, creation time, task id), leases with expiry, retry until `max_attempts`,
+  completion/failure states and JSON persistence.
+- `ocn-compute` now depends on `serde_json` (already in the workspace lock).
+- `ocn-compute enqueue` adds tasks; `ocn-compute drain` leases the next ready task,
+  discovers a paired node, submits it, and records the result, retrying on failure.
+- Verified locally: three tasks drained in priority order 9 -> 5 -> 1 with `pending=0`;
+  with no server online a task retried three times and finished `failed` with `attempts=3`.
+- Missing: retry backoff, concurrent workers, and a server-side queue.
 
 ### 2026-11-30 — MS-Compute-Fabric: candidate ranking and failover
 

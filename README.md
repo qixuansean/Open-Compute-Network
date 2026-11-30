@@ -195,6 +195,21 @@ With several paired nodes online, discovery waits one more second, prints
 with the node id as a deterministic tie-break. If a candidate fails to authenticate the
 client tries the next one (`OCN_PEER_CONNECT_FAILED` / `OCN_PEER_CONNECT_TIMEOUT`).
 
+## Task queue
+
+`ocn-compute enqueue` appends a task to a persistent JSON queue; `ocn-compute drain` leases
+the next ready task, discovers a paired node, executes it and records the outcome.
+
+```powershell
+.\target\release\ocn-compute.exe enqueue --queue .\queue.json --task-id job-1 --payload "hello" --priority 5
+.\target\release\ocn-compute.exe drain --queue .\queue.json --identity-dir "$env:TEMP\ocn_identities" --discover-timeout-secs 10
+```
+
+Ordering is higher priority first, then older `created_unix_ms`, then task id. A lease hides
+a task until it expires (`--lease-secs`, default 60), so a crashed worker cannot strand it.
+Failures increment `attempts` and retry until `max_attempts` (3); there is no backoff yet.
+Drain is sequential, and the worker identity directory must already contain `peers.json`.
+
 ## Scenarios and recorded metrics
 
 | Scenario | Meaning |

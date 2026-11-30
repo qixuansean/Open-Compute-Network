@@ -4,6 +4,7 @@ pub mod runtime;
 pub mod engine;
 pub mod dispatcher;
 pub mod deduplication;
+pub mod queue;
 pub mod workload;
 pub mod server;
 #[cfg(feature = "android-jni")]
@@ -15,5 +16,6 @@ pub use runtime::*;
 pub use engine::*;
 pub use dispatcher::*;
 pub use deduplication::*;
+pub use queue::*;
 pub use workload::*;
 pub use server::*;

@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use ocn_compute::queue::{QueuedTask, TaskQueue};
 use ocn_compute::server::{TaskClient, TaskServer};
 use ocn_core::identity::{get_pairing_store, init_pairing_store, save_pairing_store, NodeIdentity};
 use ocn_core::task_wire::{error_code, read_task_frame};
@@ -58,6 +59,10 @@ enum Command {
     Server(ServerArgs),
     /// Run the OCN compute client that submits tasks and verifies results.
     Client(ClientArgs),
+    /// Add one task to a persistent queue.
+    Enqueue(EnqueueArgs),
+    /// Drain a persistent queue by scheduling its tasks to discovered nodes.
+    Drain(DrainArgs),
 }
 
 #[derive(Args, Debug)]
@@ -147,6 +152,65 @@ struct ClientArgs {
     connect_timeout_secs: u64,
 }
 
+#[derive(Args, Debug)]
+struct EnqueueArgs {
+    /// Queue file to append to.
+    #[arg(long)]
+    queue: PathBuf,
+
+    /// Unique task id.
+    #[arg(long)]
+    task_id: String,
+
+    /// Task payload as UTF-8 text.
+    #[arg(long)]
+    payload: String,
+
+    /// Higher priorities run first.
+    #[arg(long, default_value_t = 0)]
+    priority: u8,
+
+    #[arg(long, default_value_t = 30_000)]
+    timeout_ms: u64,
+
+    /// Workload id (1 = batch_hash).
+    #[arg(long, default_value_t = 1)]
+    workload_kind: u16,
+}
+
+#[derive(Args, Debug)]
+struct DrainArgs {
+    /// Queue file to drain.
+    #[arg(long)]
+    queue: PathBuf,
+
+    /// Node id of this queue worker.
+    #[arg(long, default_value = "queue-worker")]
+    node_id: String,
+
+    #[arg(long)]
+    identity_dir: Option<PathBuf>,
+
+    #[arg(long, default_value = "OCN-Queue-Worker")]
+    name: String,
+
+    #[arg(long, default_value = DEFAULT_ENV_TOKEN)]
+    token_env: String,
+
+    #[arg(long)]
+    token: Option<String>,
+
+    #[arg(long, default_value_t = 10)]
+    discover_timeout_secs: u64,
+
+    /// Lease duration before a task may be retried.
+    #[arg(long, default_value_t = 60)]
+    lease_secs: u64,
+
+    #[arg(long, default_value_t = 20)]
+    connect_timeout_secs: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Scenario {
     All,
@@ -181,6 +245,8 @@ async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Server(args) => run_server(args).await,
         Command::Client(args) => run_client(args).await,
+        Command::Enqueue(args) => run_enqueue(args),
+        Command::Drain(args) => run_drain(args).await,
     }
 }
 
@@ -1228,6 +1294,145 @@ impl Recorder {
         self.summaries.push(summary.clone());
         summary
     }
+}
+
+fn run_enqueue(args: EnqueueArgs) -> anyhow::Result<()> {
+    let mut queue = TaskQueue::load(&args.queue).context("load task queue")?;
+    let task = QueuedTask::new(
+        args.task_id.clone(),
+        args.payload.into_bytes(),
+        args.workload_kind,
+        args.priority,
+        args.timeout_ms,
+        now_ms(),
+    );
+    if !queue.enqueue(task) {
+        anyhow::bail!("duplicate task id '{}'", args.task_id);
+    }
+    queue.save(&args.queue).context("save task queue")?;
+    println!(
+        "OCN_QUEUE_ENQUEUED task_id={} priority={} pending={}",
+        args.task_id,
+        args.priority,
+        queue.pending_count()
+    );
+    Ok(())
+}
+
+async fn run_drain(args: DrainArgs) -> anyhow::Result<()> {
+    let token = resolve_token(&args.token_env, args.token.as_deref())?;
+    let identity_dir = args
+        .identity_dir
+        .clone()
+        .unwrap_or_else(default_identity_dir);
+    let identity = NodeIdentity::load_or_generate(&args.node_id, &identity_dir)
+        .context("load or generate queue worker identity")?;
+    let pairing_file = identity_dir.join("peers.json");
+    init_pairing_store(&pairing_file).context("load pairing store")?;
+
+    let mut completed = 0u32;
+    let mut failed_attempts = 0u32;
+
+    loop {
+        let queue = TaskQueue::load(&args.queue).context("load task queue")?;
+        let now = now_ms();
+        let Some(task) = queue.next_ready(now).cloned() else {
+            break;
+        };
+
+        let mut leased = queue;
+        leased.lease(
+            &task.task_id,
+            now.saturating_add(args.lease_secs.saturating_mul(1000)),
+        );
+        leased.save(&args.queue).context("save task queue")?;
+        println!(
+            "OCN_QUEUE_LEASED task_id={} priority={} attempts={}",
+            task.task_id, task.priority, task.attempts
+        );
+
+        let candidates =
+            discover_paired_peers(Duration::from_secs(args.discover_timeout_secs.max(1))).await?;
+        let request = TaskRequestFrame::new_with_kind(
+            task.task_id.clone(),
+            task.payload.clone(),
+            task.timeout_ms,
+            task.workload_kind,
+        );
+
+        let mut succeeded = false;
+        for candidate in &candidates {
+            let transport = QuicTransport::new(
+                identity.clone(),
+                Some(candidate.fingerprint.clone()),
+                token.clone(),
+                args.name.clone(),
+                platform_id(),
+                0,
+                vec![],
+            );
+            let connect = tokio::time::timeout(
+                Duration::from_secs(args.connect_timeout_secs.max(1)),
+                transport.connect(&candidate.addr.to_string()),
+            )
+            .await;
+            let Ok(Ok(handle)) = connect else {
+                eprintln!("OCN_QUEUE_NODE_FAILED node_id={}", candidate.node_id);
+                continue;
+            };
+            let Some(connection) = handle.as_quic() else {
+                continue;
+            };
+            match TaskClient::new(connection).execute(&request).await {
+                Ok(result) if result.success => {
+                    println!(
+                        "OCN_QUEUE_COMPLETED task_id={} node_id={} execution_ms={}",
+                        task.task_id, candidate.node_id, result.execution_time_ms
+                    );
+                    succeeded = true;
+                    break;
+                }
+                Ok(result) => eprintln!(
+                    "OCN_QUEUE_TASK_REJECTED task_id={} error_code={:?} error={}",
+                    task.task_id,
+                    result.error_code,
+                    result.error_msg.unwrap_or_default()
+                ),
+                Err(error) => eprintln!(
+                    "OCN_QUEUE_TASK_FAILED task_id={} node_id={} error={error}",
+                    task.task_id, candidate.node_id
+                ),
+            }
+        }
+
+        let mut queue = TaskQueue::load(&args.queue).context("reload task queue")?;
+        if succeeded {
+            queue.complete(&task.task_id);
+            completed += 1;
+        } else {
+            let state = queue.fail(&task.task_id);
+            failed_attempts += 1;
+            println!(
+                "OCN_QUEUE_RETRY task_id={} state={:?} attempts={}",
+                task.task_id,
+                state,
+                queue
+                    .get(&task.task_id)
+                    .map(|entry| entry.attempts)
+                    .unwrap_or(0)
+            );
+        }
+        queue.save(&args.queue).context("save task queue")?;
+    }
+
+    let queue = TaskQueue::load(&args.queue).context("load task queue")?;
+    println!(
+        "OCN_QUEUE_DRAINED completed={} failed_attempts={} pending={}",
+        completed,
+        failed_attempts,
+        queue.pending_count()
+    );
+    Ok(())
 }
 
 fn owned_connection(connection: &QuicConnection) -> QuicConnection {
