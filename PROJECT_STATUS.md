@@ -14,6 +14,7 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | B-3 — machine-readable auth error codes / node exit code | **PAUSED** | Two intentionally RED tests still fail by design |
 | MS-Compute-Loopback | **COMPLETE** | 7/7 real-QUIC loopback tests pass |
 | Same-connection concurrency | **IMPLEMENTED** | Bounded spawn-per-stream + single-flight dedup; 7/7 new regression tests pass, see §7 |
+| MS-Resource-Isolation | **IMPLEMENTED** | Three admission layers (connection/node/global), shared per-node buckets, RAII permits; see §7.10 |
 | MS-Real-Device | **IN PROGRESS** | Server/client startup flow and full scenario suite verified on one host; dual-device execution pending a second Windows PC |
 
 ## 2. MS-Real-Device deliverables
@@ -149,10 +150,10 @@ Runbook: see the real-device section of [README.md](README.md).
 
 ## 6. Known behavior and risks
 
-- `TaskServer` now runs each accepted stream in its own task and bounds concurrent
-  admission with a semaphore (default: available CPUs, `with_max_inflight(n)` to override).
-  Before the 2026-11-27 fix the accept loop awaited one stream at a time; root cause,
-  before/after measurements, and remaining limits are in §7.
+- `TaskServer` runs each accepted stream in its own task. Admission is bounded by three
+  layers (per-connection, per-node, global); defaults are 8 per connection and
+  `max(global, 8)` per node, all overridable. At capacity a stream waits for a permit
+  instead of failing, and the accept loop always resumes.
 - The first task on a fresh Windows process can show a ~400 ms cold-start outlier; it is
   captured as `warmup_ms`.
 - The server's deduplication cache has a 300 s TTL and is keyed by task id. The client uses
@@ -272,7 +273,8 @@ Cross-check with the accepted single-device evidence
 ### 7.5 Implemented change
 
 Applied to `ocn-compute/src/server.rs` and `ocn-compute/src/deduplication.rs`. No wire,
-auth, or client change.
+auth, or client change. The snippet below records the 2026-11-27 change; §7.10 records the
+2026-11-30 resource-isolation extension that supersedes its admission path.
 
 ```rust
 // Accept loop: admit with a bound, then run the handler in its own task.
@@ -310,6 +312,11 @@ Details that matter:
   `ocn-node/src/bin/ocn-compute.rs` and `tests/quic_loopback.rs` needed no edits.
 - `peak_inflight()` exposes the high-water mark so the limit can be tested directly.
 
+**Updated 2026-11-30 (MS-Resource-Isolation).** The admission guard now owns one permit
+per layer (connection, node, global) and is moved into the timeout reaper as a whole. The
+per-connection bucket is local to `serve_connection`, and the per-node bucket is shared
+weakly across connections. Details in §7.10.
+
 **Single-flight deduplication (implemented).** Parallelizing would otherwise turn a
 concurrent duplicate into `ALREADY_RUNNING` (error 10) instead of a replay. The cache now
 carries a `broadcast::Sender<String>` of completed idempotency keys:
@@ -333,7 +340,7 @@ carries a `broadcast::Sender<String>` of completed idempotency keys:
 |---|---|
 | Deduplication | Concurrent identical ids are coalesced: one execution, the waiter replays the stored result with `duplicate = true`, verified in `duplicate_id_concurrent_is_coalesced`. Sequential retries behave exactly as before. Cache key, TTL (300 s), capacity (1024) unchanged. |
 | Timeout | Per-stream client timeout unchanged. The server's `request_timeout` now delays only its own stream. A timed-out execution keeps its admission permit through the reaper until the blocking closure ends. |
-| Resource limits | Strengthened: a semaphore bounds admitted work where the accept loop previously bounded it implicitly at 1. `ResourceRequirements` is still not wired. |
+| Resource limits | Strengthened: three bounded layers (per-connection, per-node, global) replace the implicit limit of 1 and the global-only semaphore. `ResourceRequirements` is still not wired. |
 | Connection interruption | Spawned handlers die with the connection; `send_result` errors were already ignored. Only an in-progress `spawn_blocking` outlives its stream, which is pre-existing and now accounted for by the reaper. Covered by `connection_interruption_isolation`. |
 | Result verification | Unaffected. One result per stream, `TaskExchange` holds the matching `RecvStream`, and `verify_for_request` (`task_wire.rs:302-311`) runs per request. No shared result state was introduced. |
 | Memory | Bounded by the admission limit instead of unbounded: at most `max_inflight` × (request + result), each up to 10 MiB on the wire. Default limit is the CPU count. A `TransportConfig` cap on `max_concurrent_bidi_streams` is still not set. |
@@ -387,16 +394,78 @@ is why the 4 MiB probe and `peak_inflight` are the primary evidence.
   result. No `TransportConfig` cap on `max_concurrent_bidi_streams` is set.
 - `spawn_blocking` work cannot be cancelled. The reaper fixes accounting only; a timed-out
   task still consumes CPU until its hash finishes.
-- A peer that opens `max_inflight` stalled streams can occupy every permit for up to
-  `request_timeout` (15 s), which now affects the whole server rather than one connection.
-  Narrowing that needs a shorter read budget or a per-peer admission cap; not done here.
+- A stalled stream still holds its admission permits until it resets or `request_timeout`
+  (15 s) expires. The per-node and per-connection caps bound the blast radius, but the
+  read budget itself was not shortened in this milestone.
+- Per-node buckets are keyed by `peer_node_id`; peers without an authenticated id share a
+  single `<unauthenticated>` bucket, so a missing id cannot bypass the node limit.
 - `ALREADY_RUNNING` (10) is no longer produced by the duplicate path: the waiter re-reads
   the cache until it reaches a terminal state or its budget expires, then returns
   `TIMEOUT`. The constant stays in the wire protocol for compatibility.
 - All measurements here are single-host loopback. Higher-RTT dual-device behaviour is
   unmeasured, and no dual-device claim is made.
 
+### 7.10 MS-Resource-Isolation (2026-11-30)
+
+Replaces the unfinished per-connection/per-node draft (hardcoded 2/4 limits, `SocketAddr`
+map keys, maps that never shrink, unused helpers) with a bounded, configurable,
+lifecycle-safe design.
+
+| Concern | Implementation |
+|---|---|
+| Limits | Global (default `available_parallelism()`), per-connection (default 8), per-node (default `max(global, 8)`), all overridable through `with_max_inflight`, `with_max_inflight_per_connection`, `with_max_inflight_per_node`. |
+| Sharing | One per-node bucket per `peer_node_id`, shared by every connection of that node. |
+| Lifecycle | The per-connection bucket is a local `Arc<Semaphore>` owned by `serve_connection`. The per-node map holds `Weak<Semaphore>`, prunes dead entries on access and removes the entry after the connection closes once no permit references it. No `SocketAddr` keys, no permanently growing maps. |
+| Over capacity | The accept loop awaits the next permit, so the connection stays alive and the stream is served later; nothing is reset or failed. |
+| Unauthenticated peers | `None` or an empty `peer_node_id` maps to one shared `<unauthenticated>` bucket. |
+| RAII | A single `AdmissionGuard` owns the connection, node and global permits plus the in-flight gauge. It drops on completion, decode error, duplicate wait and cancellation; on execution timeout the whole guard moves into the reaper that awaits the still-running `spawn_blocking` work. |
+| Ordering | Connection, then node, then global. The global permit is last, so a peer waiting for server-wide capacity never holds capacity unrelated peers need, and a connection cannot hoard node quota beyond its own connection limit. |
+| Performance | The defaults keep the documented eight-way single-connection concurrency; the 8 x 4 MiB regression still sees a narrow latency band. |
+
+Tests added in `ocn-compute/tests/quic_concurrency.rs`:
+`per_connection_limit_is_configurable_and_enforced`,
+`per_node_limit_is_shared_across_connections`,
+`different_nodes_are_not_blocked_by_a_saturated_node`,
+`connection_close_releases_admission_buckets`,
+`stalled_request_timeout_releases_all_permits`. Unit tests in `server.rs` cover the default
+limits and the unauthenticated bucket.
+
+Acceptance run (2026-11-30): 12/12 active `quic_concurrency` tests pass (1 manual probe
+ignored), 37/37 `ocn-compute` unit tests and 7/7 `quic_loopback` tests pass (from the
+workspace run before the acceptance-only test additions).
+
+Manual probe (`resource_isolation_performance_probe`, debug build, 8 x 4 MiB, one
+connection, host default global = 12):
+
+| Config | Wall | min / avg / max task | Spread | Peak | Failures |
+|---|---|---|---|---|---|
+| three-layer default (conn 8, node 12) | 5168 ms | 4358 / 4764 / 5183 ms | 1.19 | 8 | 0 |
+| global-only reproduction (conn 64, node 64) | 5212 ms | 4291 / 4762 / 5226 ms | 1.22 | 8 | 0 |
+
+Both configs admit all eight tasks together (peak 8), produce no timeouts and differ by
+under 1 %, so the defaults do not regress the documented eight-way concurrency. Absolute
+latencies are debug-build CPU-hashing numbers and are not comparable to §7.8.
+
+The execution-timeout reaper path has no automated test: the executor is pure SHA-256 and
+the minimum request timeout is 1 s, so no payload deterministically outlives its timeout
+without injecting a slow executor.
+
 ## 8. Change log
+
+### 2026-11-30 — MS-Resource-Isolation
+
+- `ocn-compute/src/server.rs`: replaced the unfinished per-connection/per-node draft with
+  three admission layers, shared `Weak`-held per-node buckets, an `AdmissionGuard` that
+  owns all three permits, capacity waiting instead of stream resets, and a shared
+  `<unauthenticated>` bucket.
+- Added `with_max_inflight_per_connection`, `with_max_inflight_per_node`,
+  `max_inflight_per_connection`, `max_inflight_per_node` and `active_node_slots`.
+- Removed the unused `ConnectionHandle` import, the dead semaphore helpers and the invalid
+  `#![allow(doc_less)]` attribute from the draft.
+- Added four isolation tests; the `quic_concurrency` suite is now 11 tests.
+- `cargo test -p ocn-compute --test quic_concurrency`: 11/11; `--lib`: 37/37;
+  `--test quic_loopback`: 7/7.
+- No wire protocol, B-2/B-3, TLS, client verification or Android changes. No Git writes.
 
 ### 2026-11-27 — same-connection concurrency fix
 
