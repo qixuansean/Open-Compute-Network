@@ -29,10 +29,10 @@ use ocn_compute::server::{TaskClient, TaskServer};
 use ocn_core::identity::{get_pairing_store, init_pairing_store, save_pairing_store, NodeIdentity};
 use ocn_core::task_wire::{error_code, read_task_frame};
 use ocn_core::{
-    open_fabric_socket, peer_score, platform_id, recv_heartbeat, recv_heartbeat_from,
-    send_heartbeat, ConnectionState, FabricHeartbeat, NodeRecord, NodeRegistry, NodeStatus,
-    QuicConnection, QuicTransport, ResourceSnapshot, TaskRequestFrame, TaskResultFrame, Transport,
-    FABRIC_GROUP, FABRIC_PORT,
+    open_fabric_socket, peer_score, peer_score_with, platform_id, recv_heartbeat,
+    recv_heartbeat_from, send_heartbeat, ConnectionState, FabricHeartbeat, NodeRecord,
+    NodeRegistry, NodeStatus, QuicConnection, QuicTransport, ResourceSnapshot, TaskRequestFrame,
+    TaskResultFrame, Transport, FABRIC_GROUP, FABRIC_PORT,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -180,6 +180,10 @@ struct EnqueueArgs {
     /// Workload id (1 = batch_hash).
     #[arg(long, default_value_t = 1)]
     workload_kind: u16,
+
+    /// Task id that must complete before this task may run (repeatable).
+    #[arg(long = "depends-on")]
+    depends_on: Vec<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -323,8 +327,9 @@ async fn run_fabric(
                         capabilities: heartbeat.capabilities.clone(),
                         resources: heartbeat.resources.clone(),
                         last_seen_unix_ms: heartbeat.sent_unix_ms,
-                        status: NodeStatus::Online,
-                    };
+                            status: NodeStatus::Online,
+                            cpu_load_ewma_pct: None,
+                        };
                     let newly_online = registry.heartbeat(record);
                     if newly_online {
                         println!(
@@ -465,9 +470,38 @@ struct PeerCandidate {
     resources: ResourceSnapshot,
 }
 
+fn rank_candidates_with_history(
+    mut candidates: Vec<PeerCandidate>,
+    identity_dir: &std::path::Path,
+) -> Vec<PeerCandidate> {
+    let registry = NodeRegistry::load(&identity_dir.join("registry.json"))
+        .unwrap_or_else(|_| NodeRegistry::new());
+    candidates.sort_by(|left, right| {
+        let left_score = peer_score_with(
+            &left.resources,
+            registry
+                .predicted_load(&left.node_id)
+                .or(left.resources.cpu_load_pct),
+        );
+        let right_score = peer_score_with(
+            &right.resources,
+            registry
+                .predicted_load(&right.node_id)
+                .or(right.resources.cpu_load_pct),
+        );
+        right_score
+            .cmp(&left_score)
+            .then_with(|| left.node_id.cmp(&right.node_id))
+    });
+    candidates
+}
+
 /// Resolve candidate endpoints: explicit out-of-band arguments, or fabric discovery
 /// restricted to nodes already present in the local pairing file.
-async fn resolve_candidates(args: &ClientArgs) -> anyhow::Result<Vec<PeerCandidate>> {
+async fn resolve_candidates(
+    args: &ClientArgs,
+    identity_dir: &std::path::Path,
+) -> anyhow::Result<Vec<PeerCandidate>> {
     match (
         &args.server,
         &args.server_node_id,
@@ -483,7 +517,8 @@ async fn resolve_candidates(args: &ClientArgs) -> anyhow::Result<Vec<PeerCandida
         }]),
         (None, None, None) => {
             let timeout = Duration::from_secs(args.discover_timeout_secs.max(1));
-            let candidates = discover_paired_peers(timeout).await?;
+            let candidates =
+                rank_candidates_with_history(discover_paired_peers(timeout).await?, identity_dir);
             if candidates.is_empty() {
                 anyhow::bail!("no paired compute node advertised within the discovery timeout");
             }
@@ -604,7 +639,7 @@ async fn run_client(args: ClientArgs) -> anyhow::Result<()> {
     let pairing_file = identity_dir.join("peers.json");
     init_pairing_store(&pairing_file).context("load pairing store")?;
 
-    let candidates = resolve_candidates(&args).await?;
+    let candidates = resolve_candidates(&args, &identity_dir).await?;
     for candidate in &candidates {
         validate_fingerprint(&candidate.fingerprint)?;
     }
@@ -1323,7 +1358,8 @@ fn run_enqueue(args: EnqueueArgs) -> anyhow::Result<()> {
         args.priority,
         args.timeout_ms,
         now_ms(),
-    );
+    )
+    .with_depends_on(args.depends_on.clone());
     if !queue.enqueue(task) {
         anyhow::bail!("duplicate task id '{}'", args.task_id);
     }
@@ -1348,9 +1384,10 @@ async fn run_drain(args: DrainArgs) -> anyhow::Result<()> {
     let pairing_file = identity_dir.join("peers.json");
     init_pairing_store(&pairing_file).context("load pairing store")?;
 
-    let candidates = std::sync::Arc::new(
+    let candidates = std::sync::Arc::new(rank_candidates_with_history(
         discover_paired_peers(Duration::from_secs(args.discover_timeout_secs.max(1))).await?,
-    );
+        &identity_dir,
+    ));
     if candidates.is_empty() {
         anyhow::bail!("no paired compute node advertised within the discovery timeout");
     }

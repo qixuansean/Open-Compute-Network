@@ -270,6 +270,9 @@ pub struct NodeRecord {
     pub resources: ResourceSnapshot,
     pub last_seen_unix_ms: u64,
     pub status: NodeStatus,
+    /// Exponentially weighted CPU load (alpha 0.3) across heartbeats.
+    #[serde(default)]
+    pub cpu_load_ewma_pct: Option<u8>,
 }
 
 /// Persistent registry of known nodes, keyed by node id.
@@ -312,6 +315,17 @@ impl NodeRegistry {
     /// Record a heartbeat. Returns `true` when the node was unknown or came back online.
     pub fn heartbeat(&mut self, mut record: NodeRecord) -> bool {
         record.status = NodeStatus::Online;
+        let previous_ewma = self
+            .nodes
+            .get(&record.node_id)
+            .and_then(|existing| existing.cpu_load_ewma_pct);
+        record.cpu_load_ewma_pct = match (previous_ewma, record.resources.cpu_load_pct) {
+            (Some(previous), Some(load)) => Some(
+                ((u32::from(previous) * 7 + u32::from(load) * 3) / 10).min(100) as u8,
+            ),
+            (None, Some(load)) => Some(load),
+            (previous, None) => previous,
+        };
         let was_offline = self
             .nodes
             .get(&record.node_id)
@@ -319,6 +333,14 @@ impl NodeRegistry {
             .unwrap_or(true);
         self.nodes.insert(record.node_id.clone(), record);
         was_offline
+    }
+
+    /// Predicted CPU load: the EWMA when available, otherwise the last snapshot.
+    pub fn predicted_load(&self, node_id: &str) -> Option<u8> {
+        let record = self.nodes.get(node_id)?;
+        record
+            .cpu_load_ewma_pct
+            .or(record.resources.cpu_load_pct)
     }
 
     /// Mark every online node whose last heartbeat is older than `timeout` as offline.
@@ -377,11 +399,16 @@ fn unix_ms() -> u64 {
 /// Available memory and cores dominate; an unknown load is treated as a mild 75 % factor
 /// rather than as idle.
 pub fn peer_score(resources: &ResourceSnapshot) -> u64 {
+    peer_score_with(resources, resources.cpu_load_pct)
+}
+
+/// Like [`peer_score`] but with an explicit load estimate (for example an EWMA).
+pub fn peer_score_with(resources: &ResourceSnapshot, load_pct: Option<u8>) -> u64 {
     let base = resources
         .memory_available_mb
         .saturating_add(u64::from(resources.cpu_cores) * 64);
-    let factor = match resources.cpu_load_pct {
-        Some(load) => u64::from(100u8.saturating_sub(load)),
+    let factor = match load_pct {
+        Some(load) => u64::from(100u8.saturating_sub(load.min(100))),
         None => 75,
     };
     base.saturating_mul(factor) / 100
@@ -406,6 +433,7 @@ mod tests {
             },
             last_seen_unix_ms: seen_ms,
             status: NodeStatus::Online,
+            cpu_load_ewma_pct: None,
         }
     }
 
@@ -451,6 +479,21 @@ mod tests {
         let ids: Vec<&str> = loaded.nodes().iter().map(|n| n.node_id.as_str()).collect();
         assert_eq!(ids, vec!["node-a", "node-b"]);
         assert_eq!(loaded.get("node-a").expect("node-a").resources.cpu_cores, 8);
+    }
+
+    #[test]
+    fn ewma_smooths_load_and_predicts() {
+        let mut registry = NodeRegistry::new();
+
+        let mut busy = record("node-a", 1_000);
+        busy.resources.cpu_load_pct = Some(100);
+        registry.heartbeat(busy);
+        assert_eq!(registry.predicted_load("node-a"), Some(100));
+
+        let mut idle = record("node-a", 2_000);
+        idle.resources.cpu_load_pct = Some(0);
+        registry.heartbeat(idle);
+        assert_eq!(registry.predicted_load("node-a"), Some(70));
     }
 
     #[test]

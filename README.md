@@ -205,6 +205,10 @@ With several paired nodes online, discovery waits one more second, prints
 with the node id as a deterministic tie-break. If a candidate fails to authenticate the
 client tries the next one (`OCN_PEER_CONNECT_FAILED` / `OCN_PEER_CONNECT_TIMEOUT`).
 
+The persisted registry also keeps an EWMA of each peer's CPU load (alpha 0.3). When
+`registry.json` exists next to the identity, ranking uses that estimate instead of a single
+heartbeat snapshot; without history it falls back to the latest sample.
+
 ## Task queue
 
 `ocn-compute enqueue` appends a task to a persistent JSON queue; `ocn-compute drain` leases
@@ -216,8 +220,10 @@ the next ready task, discovers a paired node, executes it and records the outcom
 .\target\release\ocn-compute.exe drain --queue .\queue.json --identity-dir "$env:TEMP\ocn_identities" --discover-timeout-secs 10 --workers 3
 ```
 
-Ordering is higher priority first, then older `created_unix_ms`, then task id. A lease hides
-a task until it expires (`--lease-secs`, default 60), so a crashed worker cannot strand it.
+Ordering is higher priority first, then older `created_unix_ms`, then task id. `--depends-on`
+(repeatable) blocks a task until every named task has completed; a dependency that never
+completes keeps the dependent pending. A lease hides a task until it expires
+(`--lease-secs`, default 60), so a crashed worker cannot strand it.
 Failures increment `attempts` and retry until `max_attempts` (3) with exponential backoff
 (2 s, 4 s, 8 s, ... capped at 60 s); a task waiting for its backoff is left pending for a
 later `drain`. Drain discovers nodes once, then runs `--workers` concurrent workers against

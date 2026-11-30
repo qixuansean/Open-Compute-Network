@@ -35,6 +35,9 @@ pub struct QueuedTask {
     /// Earliest time the task may run again after a failed attempt (retry backoff).
     #[serde(default)]
     pub available_at_unix_ms: u64,
+    /// Task ids that must be `Completed` before this task can run.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     pub state: QueueState,
 }
 
@@ -59,8 +62,15 @@ impl QueuedTask {
             created_unix_ms,
             leased_until_unix_ms: None,
             available_at_unix_ms: 0,
+            depends_on: Vec::new(),
             state: QueueState::Pending,
         }
+    }
+
+    /// Declare dependencies that must complete before this task may run.
+    pub fn with_depends_on(mut self, depends_on: Vec<String>) -> Self {
+        self.depends_on = depends_on;
+        self
     }
 
     fn is_ready(&self, now_unix_ms: u64) -> bool {
@@ -127,12 +137,20 @@ impl TaskQueue {
         true
     }
 
-    /// Next task that may run now: pending, or leased with an expired lease.
+    /// Next task that may run now: pending (or expired lease), dependencies completed.
     pub fn next_ready(&self, now_unix_ms: u64) -> Option<&QueuedTask> {
         self.tasks
             .iter()
-            .filter(|task| task.is_ready(now_unix_ms))
+            .filter(|task| task.is_ready(now_unix_ms) && self.dependencies_satisfied(task))
             .min_by(|left, right| left.order_key().cmp(&right.order_key()))
+    }
+
+    fn dependencies_satisfied(&self, task: &QueuedTask) -> bool {
+        task.depends_on.iter().all(|dependency| {
+            self.tasks
+                .iter()
+                .any(|candidate| candidate.task_id == *dependency && candidate.state == QueueState::Completed)
+        })
     }
 
     /// Lease a ready task to one worker until `leased_until_unix_ms`.
@@ -258,6 +276,24 @@ mod tests {
         assert!(queue.enqueue(task("a", 1, 0)));
         assert!(!queue.enqueue(task("a", 9, 9)));
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn dependency_blocks_until_completed() {
+        let mut queue = TaskQueue::new();
+        queue.enqueue(task("parent", 5, 100));
+        queue.enqueue(task("child", 1, 101).with_depends_on(vec!["parent".to_string()]));
+
+        assert_eq!(queue.next_ready(0).expect("parent").task_id, "parent");
+        queue.complete("parent");
+        assert_eq!(queue.next_ready(0).expect("child").task_id, "child");
+    }
+
+    #[test]
+    fn unknown_dependency_blocks_task() {
+        let mut queue = TaskQueue::new();
+        queue.enqueue(task("orphan", 1, 1).with_depends_on(vec!["missing".to_string()]));
+        assert!(queue.next_ready(0).is_none());
     }
 
     #[test]

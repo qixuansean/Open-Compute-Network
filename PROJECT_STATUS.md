@@ -19,8 +19,8 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Android-Node | **PARTIAL** | arm64 node executes real tasks over QUIC; APK install blocked on the test device; Android→Windows direction unverified |
 | MS-Node-Management | **IN PROGRESS** | Pairing persistence (`peers.json`) implemented; registry, heartbeat, resource monitor and reputation pending |
 | MS-Offloadable-Workload | **IMPLEMENTED (batch_hash, npc_ai)** | Wire v2 `task_kind`; server dispatch by workload; `npc_ai` deterministic BFS workload verified over QUIC and through the queue |
-| MS-Compute-Fabric | **IMPLEMENTED (registry/heartbeat/discovery/ranking)** | Heartbeat, registry, offline detection, client discovery, candidate ranking and failover verified on one host; queue and preemption pending |
-| MS-Task-Queue | **PARTIAL** | Persistent priority queue, leases, exponential backoff, concurrent `drain` workers verified; server-side queue pending |
+| MS-Compute-Fabric | **IMPLEMENTED (registry/heartbeat/discovery/ranking/EWMA)** | Heartbeat, registry, offline detection, discovery, load-aware ranking and CPU-load EWMA verified on one host; preemption pending |
+| MS-Task-Queue | **PARTIAL** | Persistent priority queue, leases, backoff, dependencies (DAG) and concurrent `drain` workers verified; server-side queue pending |
 
 ## 2. MS-Real-Device deliverables
 
@@ -489,6 +489,18 @@ the minimum request timeout is 1 s, so no payload deterministically outlives its
 without injecting a slow executor.
 
 ## 8. Change log
+
+### 2026-11-30 — Predictive load (EWMA) and queue dependencies
+
+- `ocn-core/src/fabric.rs`: `NodeRecord.cpu_load_ewma_pct` updated on every heartbeat
+  (alpha 0.3); `predicted_load()` and `peer_score_with()` let callers rank with the smoothed
+  estimate. Without history the latest sample is used.
+- `ocn-node/src/bin/ocn-compute.rs`: both client discovery and `drain` re-rank candidates
+  with the persisted registry's EWMA when `registry.json` exists.
+- `ocn-compute/src/queue.rs`: `depends_on` + `next_ready` only releases a task once every
+  dependency is `Completed`; `enqueue --depends-on` (repeatable) exposes it.
+- Verified: a priority-9 child waited for a priority-1 parent; two nodes reported
+  `load=30/24` and `ewma=26/26` in `registry.json`.
 
 ### 2026-11-30 — Concurrent drain workers and the `npc_ai` workload
 
