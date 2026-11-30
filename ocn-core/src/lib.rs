@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod auth;
 pub mod messages;
 pub mod task_wire;
+pub mod fabric;
 
 #[cfg(feature = "android-jni")]
 pub mod jni_api;
@@ -27,6 +28,7 @@ pub use task_wire::{
     decode_task_request,
 };
 pub use metrics::NodeMetrics;
+pub use fabric::{NodeRecord, NodeRegistry, NodeStatus, ResourceSnapshot};
 pub use discovery::{DiscoveryRecord, platform_id, start_multicast_listener, advertise_discovery, browse_discovery};
 pub use auth::{PendingChallengeStore, PendingChallenge, ReplayCache, ReplayKey, extract_tls_exporter_binding, derive_session_auth_key, compute_auth_proof};
 pub use messages::{ConnectionState, HelloPayload, AuthChallengePayload, AuthResponsePayload, AuthResultPayload, NodeInfoPayload, PingPayload, PongPayload, DisconnectPayload};

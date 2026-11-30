@@ -19,6 +19,7 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Android-Node | **PARTIAL** | arm64 node executes real tasks over QUIC; APK install blocked on the test device; Android→Windows direction unverified |
 | MS-Node-Management | **IN PROGRESS** | Pairing persistence (`peers.json`) implemented; registry, heartbeat, resource monitor and reputation pending |
 | MS-Offloadable-Workload | **IN PROGRESS** | Wire v2 `task_kind` + dispatch; only `batch_hash` implemented, unknown kinds rejected |
+| MS-Compute-Fabric | **IN PROGRESS** | `NodeRegistry` + `ResourceSnapshot` implemented and tested; heartbeat transport and scheduler integration pending |
 
 ## 2. MS-Real-Device deliverables
 
@@ -484,6 +485,17 @@ the minimum request timeout is 1 s, so no payload deterministically outlives its
 without injecting a slow executor.
 
 ## 8. Change log
+
+### 2026-11-30 — MS-Compute-Fabric: registry and resource snapshot
+
+- `ocn-core/src/fabric.rs`: `ResourceSnapshot::collect` (CPU cores, total/available memory;
+  CPU load and GPU presence stay `None` when not measured), `NodeRecord`, `NodeStatus`, and
+  a persistent `NodeRegistry` with heartbeat upsert, offline timeout and JSON roundtrip.
+- No new dependencies; Windows memory uses `GlobalMemoryStatusEx`, Linux/Android read
+  `/proc/meminfo`, so the Android build is unaffected.
+- Heartbeat transport, CLI wiring and scheduler integration are still pending.
+- Tests: heartbeat transitions (unknown/online/offline/returning), early-timeout guard,
+  registry JSON roundtrip, and snapshot sanity.
 
 ### 2026-11-30 — MS-Offloadable-Workload: task wire v2
 

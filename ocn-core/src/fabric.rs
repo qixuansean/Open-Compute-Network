@@ -1,0 +1,290 @@
+//! Compute fabric: node records, resource snapshots and the local node registry.
+//!
+//! This is the data substrate for scheduling and negotiation. Transport (heartbeat
+//! exchange) is wired separately; the registry only records what it is told and never
+//! invents load numbers.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+/// Point-in-time resource view of one node. Missing values stay `None`; callers must not
+/// treat an unknown GPU or CPU load as zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceSnapshot {
+    pub cpu_cores: u16,
+    pub cpu_load_pct: Option<u8>,
+    pub memory_total_mb: u64,
+    pub memory_available_mb: u64,
+    pub gpu_present: Option<bool>,
+    pub captured_unix_ms: u64,
+}
+
+impl ResourceSnapshot {
+    /// Best-effort snapshot of this process host. Fields that cannot be measured stay
+    /// empty rather than being fabricated.
+    pub fn collect() -> Self {
+        let cpu_cores = std::thread::available_parallelism()
+            .map(|threads| threads.get().min(u16::MAX as usize) as u16)
+            .unwrap_or(1);
+        let (memory_total_mb, memory_available_mb) = memory_mb().unwrap_or((0, 0));
+        Self {
+            cpu_cores,
+            cpu_load_pct: None,
+            memory_total_mb,
+            memory_available_mb,
+            gpu_present: None,
+            captured_unix_ms: unix_ms(),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn memory_mb() -> Option<(u64, u64)> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    let mut status = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return None;
+    }
+    Some((status.total_phys / 1024 / 1024, status.avail_phys / 1024 / 1024))
+}
+
+#[cfg(not(windows))]
+fn memory_mb() -> Option<(u64, u64)> {
+    let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total_kb = None;
+    let mut available_kb = None;
+    for line in meminfo.lines() {
+        if let Some(value) = line.strip_prefix("MemTotal:") {
+            total_kb = value.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+        } else if let Some(value) = line.strip_prefix("MemAvailable:") {
+            available_kb = value.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    Some((total_kb? / 1024, available_kb.unwrap_or(0) / 1024))
+}
+
+/// Reachability state of a node as last observed by the registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeStatus {
+    Online,
+    Offline,
+}
+
+/// One known node and its last reported state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRecord {
+    pub node_id: String,
+    pub fingerprint: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub resources: ResourceSnapshot,
+    pub last_seen_unix_ms: u64,
+    pub status: NodeStatus,
+}
+
+/// Persistent registry of known nodes, keyed by node id.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct NodeRegistry {
+    #[serde(default)]
+    nodes: BTreeMap<String, NodeRecord>,
+}
+
+impl NodeRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Load a registry file; a missing or empty file yields an empty registry.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let bytes = fs::read(path)?;
+        if bytes.is_empty() {
+            return Ok(Self::new());
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|error| anyhow::anyhow!("parse node registry {}: {error}", path.display()))
+    }
+
+    /// Persist the registry as sorted, pretty JSON.
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let encoded = serde_json::to_vec_pretty(self)?;
+        fs::write(path, encoded)?;
+        Ok(())
+    }
+
+    /// Record a heartbeat. Returns `true` when the node was unknown or came back online.
+    pub fn heartbeat(&mut self, mut record: NodeRecord) -> bool {
+        record.status = NodeStatus::Online;
+        let was_offline = self
+            .nodes
+            .get(&record.node_id)
+            .map(|existing| existing.status == NodeStatus::Offline)
+            .unwrap_or(true);
+        self.nodes.insert(record.node_id.clone(), record);
+        was_offline
+    }
+
+    /// Mark every online node whose last heartbeat is older than `timeout` as offline.
+    /// Returns the ids that transitioned in this call.
+    pub fn mark_offline(&mut self, now_unix_ms: u64, timeout: Duration) -> Vec<String> {
+        let timeout_ms = timeout.as_millis() as u64;
+        let mut transitioned = Vec::new();
+        for record in self.nodes.values_mut() {
+            if record.status == NodeStatus::Online
+                && now_unix_ms.saturating_sub(record.last_seen_unix_ms) > timeout_ms
+            {
+                record.status = NodeStatus::Offline;
+                transitioned.push(record.node_id.clone());
+            }
+        }
+        transitioned
+    }
+
+    /// Remove a node entirely; returns whether it existed.
+    pub fn remove(&mut self, node_id: &str) -> bool {
+        self.nodes.remove(node_id).is_some()
+    }
+
+    pub fn get(&self, node_id: &str) -> Option<&NodeRecord> {
+        self.nodes.get(node_id)
+    }
+
+    pub fn nodes(&self) -> Vec<&NodeRecord> {
+        self.nodes.values().collect()
+    }
+
+    pub fn online_count(&self) -> usize {
+        self.nodes
+            .values()
+            .filter(|record| record.status == NodeStatus::Online)
+            .count()
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(node_id: &str, seen_ms: u64) -> NodeRecord {
+        NodeRecord {
+            node_id: node_id.to_string(),
+            fingerprint: "a".repeat(64),
+            capabilities: vec!["workload:batch_hash".to_string()],
+            resources: ResourceSnapshot {
+                cpu_cores: 8,
+                cpu_load_pct: Some(25),
+                memory_total_mb: 16_384,
+                memory_available_mb: 8_192,
+                gpu_present: Some(true),
+                captured_unix_ms: seen_ms,
+            },
+            last_seen_unix_ms: seen_ms,
+            status: NodeStatus::Online,
+        }
+    }
+
+    #[test]
+    fn heartbeat_marks_unknown_and_returning_nodes() {
+        let mut registry = NodeRegistry::new();
+        assert!(registry.heartbeat(record("node-a", 1_000)));
+        assert!(!registry.heartbeat(record("node-a", 2_000)));
+        assert_eq!(registry.online_count(), 1);
+
+        let offline = registry.mark_offline(20_000, Duration::from_secs(5));
+        assert_eq!(offline, vec!["node-a".to_string()]);
+        assert_eq!(registry.online_count(), 0);
+
+        assert!(registry.heartbeat(record("node-a", 21_000)));
+        assert_eq!(registry.online_count(), 1);
+    }
+
+    #[test]
+    fn offline_timeout_does_not_fire_early() {
+        let mut registry = NodeRegistry::new();
+        registry.heartbeat(record("node-a", 10_000));
+        assert!(registry
+            .mark_offline(12_000, Duration::from_secs(5))
+            .is_empty());
+        assert_eq!(registry.online_count(), 1);
+    }
+
+    #[test]
+    fn registry_roundtrips_through_json() {
+        let dir = std::env::temp_dir().join(format!("ocn_fabric_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("registry.json");
+
+        let mut registry = NodeRegistry::load(&path).expect("load missing");
+        assert!(registry.is_empty());
+        registry.heartbeat(record("node-b", 1_000));
+        registry.heartbeat(record("node-a", 1_000));
+        registry.save(&path).expect("save");
+
+        let loaded = NodeRegistry::load(&path).expect("reload");
+        assert_eq!(loaded.len(), 2);
+        let ids: Vec<&str> = loaded.nodes().iter().map(|n| n.node_id.as_str()).collect();
+        assert_eq!(ids, vec!["node-a", "node-b"]);
+        assert_eq!(loaded.get("node-a").expect("node-a").resources.cpu_cores, 8);
+    }
+
+    #[test]
+    fn collect_reports_cores_and_timestamp() {
+        let snapshot = ResourceSnapshot::collect();
+        assert!(snapshot.cpu_cores >= 1);
+        assert!(snapshot.captured_unix_ms > 0);
+    }
+}
