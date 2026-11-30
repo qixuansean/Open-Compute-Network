@@ -28,8 +28,9 @@ use ocn_compute::server::{TaskClient, TaskServer};
 use ocn_core::identity::{get_pairing_store, init_pairing_store, save_pairing_store, NodeIdentity};
 use ocn_core::task_wire::{error_code, read_task_frame};
 use ocn_core::{
-    platform_id, ConnectionState, QuicConnection, QuicTransport, TaskRequestFrame,
-    TaskResultFrame, Transport,
+    open_fabric_socket, platform_id, recv_heartbeat, send_heartbeat, ConnectionState,
+    FabricHeartbeat, NodeRecord, NodeRegistry, NodeStatus, QuicConnection, QuicTransport,
+    ResourceSnapshot, TaskRequestFrame, TaskResultFrame, Transport, FABRIC_GROUP, FABRIC_PORT,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -177,6 +178,92 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+async fn run_fabric(
+    node_id: String,
+    fingerprint: String,
+    identity_dir: PathBuf,
+) -> anyhow::Result<()> {
+    let socket = open_fabric_socket(FABRIC_PORT)
+        .await
+        .context("bind fabric heartbeat socket")?;
+    let registry_path = identity_dir.join("registry.json");
+    let mut registry = NodeRegistry::load(&registry_path).context("load node registry")?;
+
+    println!(
+        "OCN_FABRIC_READY node_id={} group={} port={} registry={}",
+        node_id,
+        FABRIC_GROUP,
+        FABRIC_PORT,
+        registry_path.display()
+    );
+
+    let mut ticker = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        enum Event {
+            Tick,
+            Heartbeat(Option<FabricHeartbeat>),
+        }
+
+        let event = tokio::select! {
+            _ = ticker.tick() => Event::Tick,
+            received = recv_heartbeat(&socket) => Event::Heartbeat(received.ok()),
+        };
+
+        match event {
+            Event::Tick => {
+                let heartbeat = FabricHeartbeat {
+                    node_id: node_id.clone(),
+                    fingerprint: fingerprint.clone(),
+                    capabilities: vec!["workload:batch_hash".to_string()],
+                    resources: ResourceSnapshot::collect(),
+                    sent_unix_ms: now_ms(),
+                };
+                let _ = send_heartbeat(&socket, &heartbeat).await;
+                let offline =
+                    registry.mark_offline(heartbeat.sent_unix_ms, Duration::from_secs(15));
+                if !offline.is_empty() {
+                    for peer in &offline {
+                        println!("OCN_PEER_OFFLINE node_id={peer}");
+                    }
+                    let _ = registry.save(&registry_path);
+                }
+            }
+            Event::Heartbeat(Some(heartbeat)) => {
+                if heartbeat.node_id != node_id {
+                    let record = NodeRecord {
+                        node_id: heartbeat.node_id.clone(),
+                        fingerprint: heartbeat.fingerprint.clone(),
+                        capabilities: heartbeat.capabilities.clone(),
+                        resources: heartbeat.resources.clone(),
+                        last_seen_unix_ms: heartbeat.sent_unix_ms,
+                        status: NodeStatus::Online,
+                    };
+                    let newly_online = registry.heartbeat(record);
+                    if newly_online {
+                        println!(
+                            "OCN_PEER_ONLINE node_id={} cpu_cores={} mem_total_mb={} mem_available_mb={} capabilities={:?}",
+                            heartbeat.node_id,
+                            heartbeat.resources.cpu_cores,
+                            heartbeat.resources.memory_total_mb,
+                            heartbeat.resources.memory_available_mb,
+                            heartbeat.capabilities
+                        );
+                    }
+                    let _ = registry.save(&registry_path);
+                }
+            }
+            Event::Heartbeat(None) => {}
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
     let token = resolve_token(&args.token_env, args.token.as_deref())?;
     let socket: SocketAddr = args
@@ -207,6 +294,15 @@ async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
         .start_server(&args.listen)
         .await
         .with_context(|| format!("start QUIC server on {}", args.listen))?;
+
+    let fabric_node_id = args.node_id.clone();
+    let fabric_fingerprint = identity.fingerprint.clone();
+    let fabric_dir = identity_dir.clone();
+    tokio::spawn(async move {
+        if let Err(error) = run_fabric(fabric_node_id, fabric_fingerprint, fabric_dir).await {
+            eprintln!("OCN_FABRIC_DISABLED {error:#}");
+        }
+    });
 
     println!(
         "OCN_COMPUTE_SERVER_READY node_id={} fingerprint={} listen={}",

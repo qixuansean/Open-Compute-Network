@@ -163,6 +163,21 @@ This is the extension point for offloadable workloads: a new workload must defin
 input validation and result-verification policy. Hash comparison is only valid for
 deterministic outputs; AI or physics workloads need explicit acceptance rules instead.
 
+## Compute fabric (local network)
+
+`ocn-compute server` advertises a heartbeat on UDP multicast `239.255.42.99:53530` every
+5 s and records peers in `<identity-dir>/registry.json`. A peer silent for 15 s is marked
+offline. Each heartbeat carries the node id, certificate fingerprint, capabilities
+(`workload:batch_hash`) and a best-effort resource snapshot (CPU cores, total/available
+memory; CPU load and GPU presence stay `null` until measured).
+
+Heartbeats are **unauthenticated LAN advertisements**. They are discovery and scheduling
+hints, not a trust store: the fingerprint in a heartbeat is not proof of identity. Trust
+still comes from the B-2 handshake and the persisted pairing file.
+
+Verified locally with two instances on one host (multicast loopback): mutual discovery,
+offline after the timeout, and rejoin after restart; registry state persists.
+
 ## Scenarios and recorded metrics
 
 | Scenario | Meaning |

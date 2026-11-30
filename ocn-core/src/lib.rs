@@ -28,7 +28,10 @@ pub use task_wire::{
     decode_task_request,
 };
 pub use metrics::NodeMetrics;
-pub use fabric::{NodeRecord, NodeRegistry, NodeStatus, ResourceSnapshot};
+pub use fabric::{
+    open_fabric_socket, recv_heartbeat, send_heartbeat, FabricHeartbeat, NodeRecord,
+    NodeRegistry, NodeStatus, ResourceSnapshot, FABRIC_GROUP, FABRIC_PORT,
+};
 pub use discovery::{DiscoveryRecord, platform_id, start_multicast_listener, advertise_discovery, browse_discovery};
 pub use auth::{PendingChallengeStore, PendingChallenge, ReplayCache, ReplayKey, extract_tls_exporter_binding, derive_session_auth_key, compute_auth_proof};
 pub use messages::{ConnectionState, HelloPayload, AuthChallengePayload, AuthResponsePayload, AuthResultPayload, NodeInfoPayload, PingPayload, PongPayload, DisconnectPayload};

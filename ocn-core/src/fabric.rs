@@ -6,10 +6,69 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tokio::net::UdpSocket;
+
+/// Multicast group used for fabric heartbeats. Kept off 5353 so it never collides with
+/// mDNS responders.
+pub const FABRIC_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 99);
+
+/// Default UDP port for fabric heartbeats.
+pub const FABRIC_PORT: u16 = 53530;
+
+/// One fabric heartbeat: identity, capability advertisement and a resource snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabricHeartbeat {
+    pub node_id: String,
+    pub fingerprint: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub resources: ResourceSnapshot,
+    pub sent_unix_ms: u64,
+}
+
+/// Open the shared heartbeat socket and join the fabric multicast group.
+///
+/// `SO_REUSEADDR` lets several nodes run on one host, which is how the fabric is tested
+/// before a second physical machine is available.
+pub async fn open_fabric_socket(port: u16) -> anyhow::Result<UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+    let std_socket: std::net::UdpSocket = socket.into();
+    let socket = UdpSocket::from_std(std_socket)?;
+    socket.join_multicast_v4(FABRIC_GROUP, Ipv4Addr::UNSPECIFIED)?;
+    socket.set_multicast_loop_v4(true)?;
+    Ok(socket)
+}
+
+/// Broadcast one heartbeat to the fabric group.
+pub async fn send_heartbeat(socket: &UdpSocket, heartbeat: &FabricHeartbeat) -> anyhow::Result<()> {
+    let payload = serde_json::to_vec(heartbeat)?;
+    if payload.len() > 8192 {
+        anyhow::bail!("fabric heartbeat is {} bytes, exceeding 8 KiB", payload.len());
+    }
+    socket.send_to(&payload, (FABRIC_GROUP, FABRIC_PORT)).await?;
+    Ok(())
+}
+
+/// Receive one heartbeat from the fabric group.
+pub async fn recv_heartbeat(socket: &UdpSocket) -> anyhow::Result<FabricHeartbeat> {
+    let mut buffer = [0u8; 8192];
+    let (len, _from) = socket.recv_from(&mut buffer).await?;
+    serde_json::from_slice(&buffer[..len])
+        .map_err(|error| anyhow::anyhow!("decode fabric heartbeat: {error}"))
+}
 
 /// Point-in-time resource view of one node. Missing values stay `None`; callers must not
 /// treat an unknown GPU or CPU load as zero.
@@ -279,6 +338,27 @@ mod tests {
         let ids: Vec<&str> = loaded.nodes().iter().map(|n| n.node_id.as_str()).collect();
         assert_eq!(ids, vec!["node-a", "node-b"]);
         assert_eq!(loaded.get("node-a").expect("node-a").resources.cpu_cores, 8);
+    }
+
+    #[test]
+    fn heartbeat_roundtrips_through_json() {
+        let heartbeat = FabricHeartbeat {
+            node_id: "node-a".to_string(),
+            fingerprint: "a".repeat(64),
+            capabilities: vec!["workload:batch_hash".to_string()],
+            resources: ResourceSnapshot {
+                cpu_cores: 4,
+                cpu_load_pct: None,
+                memory_total_mb: 8_192,
+                memory_available_mb: 4_096,
+                gpu_present: None,
+                captured_unix_ms: 42,
+            },
+            sent_unix_ms: 43,
+        };
+        let encoded = serde_json::to_vec(&heartbeat).expect("encode");
+        let decoded: FabricHeartbeat = serde_json::from_slice(&encoded).expect("decode");
+        assert_eq!(decoded, heartbeat);
     }
 
     #[test]

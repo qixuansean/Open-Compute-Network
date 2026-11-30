@@ -19,7 +19,7 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Android-Node | **PARTIAL** | arm64 node executes real tasks over QUIC; APK install blocked on the test device; Android→Windows direction unverified |
 | MS-Node-Management | **IN PROGRESS** | Pairing persistence (`peers.json`) implemented; registry, heartbeat, resource monitor and reputation pending |
 | MS-Offloadable-Workload | **IN PROGRESS** | Wire v2 `task_kind` + dispatch; only `batch_hash` implemented, unknown kinds rejected |
-| MS-Compute-Fabric | **IN PROGRESS** | `NodeRegistry` + `ResourceSnapshot` implemented and tested; heartbeat transport and scheduler integration pending |
+| MS-Compute-Fabric | **IMPLEMENTED (registry/heartbeat)** | Multicast heartbeat + `registry.json` + offline detection verified on one host; scheduler/queue integration pending |
 
 ## 2. MS-Real-Device deliverables
 
@@ -195,6 +195,9 @@ Runbook: see the real-device section of [README.md](README.md).
 - Task wire version is now 2: requests carry `task_kind: u16`. v1 requests are decoded as
   `batch_hash`; unknown kinds are rejected with `UNSUPPORTED_TASK`. v1-only peers cannot
   connect to v2 nodes.
+- Fabric heartbeats are unauthenticated multicast JSON (`239.255.42.99:53530`). They are
+  advisory discovery/scheduling hints, not a trust store; a LAN peer can spoof a record.
+  Identity still comes from B-2 and `peers.json`.
 
 ## 7. Same-connection concurrency: root cause, fix, and measurement
 
@@ -485,6 +488,18 @@ the minimum request timeout is 1 s, so no payload deterministically outlives its
 without injecting a slow executor.
 
 ## 8. Change log
+
+### 2026-11-30 — MS-Compute-Fabric: heartbeat transport
+
+- `ocn-core/src/fabric.rs`: `FabricHeartbeat`, multicast socket (`239.255.42.99:53530`,
+  `SO_REUSEADDR`), `send_heartbeat` / `recv_heartbeat`.
+- `ocn-node/src/bin/ocn-compute.rs`: the server advertises every 5 s, records peers,
+  prints `OCN_FABRIC_READY` / `OCN_PEER_ONLINE` / `OCN_PEER_OFFLINE`, and persists
+  `<identity-dir>/registry.json`. Peers silent for 15 s are marked offline.
+- Verified locally with two instances: mutual discovery with resources/capabilities,
+  offline transition after the timeout, rejoin after restart, registry persisted.
+- Heartbeats are unauthenticated LAN advertisements and must not be treated as trust.
+  Scheduler integration, queue and preemption are still pending.
 
 ### 2026-11-30 — MS-Compute-Fabric: registry and resource snapshot
 
