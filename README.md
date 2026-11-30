@@ -13,7 +13,8 @@ additional status reports; update that file instead.
 | B-2 identity authentication | **CLOSED** (implemented, unchanged) |
 | B-3 auth error codes / exit codes | **CLOSED** — AuthResult carries a non-zero error code; the CLI exits non-zero on auth failure |
 | MS-Compute-Loopback | **COMPLETE** — 7/7 real-QUIC loopback tests pass |
-| MS-Real-Device | **IN PROGRESS** — server/client startup flow verified on one host; dual-device run pending a second Windows PC |
+| MS-Real-Device | **IN PROGRESS** — Windows + Android cross-device run verified; two-Windows run still pending |
+| MS-Android-Node | **PARTIAL** — arm64 node executes real tasks; APK install blocked on the test device; Android→Windows direction unverified |
 
 ## Security posture
 
@@ -97,6 +98,58 @@ New-NetFirewallRule -DisplayName "OCN Compute QUIC" `
 
 Remove the rule after testing if the port is not needed permanently.
 
+When the Windows machine is the **client**, a rule for local port 9100 is not enough: the
+client uses an ephemeral UDP port for replies. Add an all-UDP inbound rule temporarily
+(`New-NetFirewallRule -DisplayName "OCN QUIC" -Direction Inbound -Protocol UDP -Action Allow -Profile Any`),
+run the test, then remove it.
+
+## Android compute node (arm64, verified 2026-11-30)
+
+The compute server also builds for Android, both as an arm64 executable and as a JNI
+library (`--features android-jni` on `ocn-compute`). The device runs the real `TaskServer`
+with the normal B-2 handshake; the Windows client verifies every result hash.
+
+Build and push the arm64 executable:
+
+```powershell
+$ndk = "$env:LOCALAPPDATA\Android\Sdk\ndk\26.1.10909125\toolchains\llvm\prebuilt\windows-x86_64\bin"
+$env:CC_aarch64_linux_android = "$ndk\aarch64-linux-android34-clang.cmd"
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$ndk\aarch64-linux-android34-clang.cmd"
+cargo build --target aarch64-linux-android --release -p ocn-node --bin ocn-compute
+adb push target\aarch64-linux-android\release\ocn-compute /data/local/tmp/ocn-compute
+adb shell chmod 755 /data/local/tmp/ocn-compute
+```
+
+Start the node on the device (keep the session alive, e.g. a second terminal):
+
+```powershell
+adb shell "OCN_PAIRING_TOKEN=<same-token> /data/local/tmp/ocn-compute server `
+  --node-id android-node-01 --listen 0.0.0.0:9100 `
+  --identity-dir /data/local/tmp/ocn_identities"
+```
+
+Then run the Windows client against the device address, using the node id and fingerprint
+printed by `OCN_COMPUTE_SERVER_READY`.
+
+Verified result (Windows client → Android server, USB tether): **16/16 tasks passed**,
+connect 24.6 ms, 3,408,040 B in 1000.5 ms (3.25 MiB/s). Evidence:
+`artifacts/ms-real-device/android-dual-device-report.json`.
+
+### Android / network limitations
+
+- **Router client isolation**: on the current Deco mesh the PC and the phone resolve each
+  other by ARP, but unicast IP traffic between Wi-Fi clients is dropped in both directions.
+  Device-to-device testing over Wi-Fi is impossible until client isolation is disabled on
+  the Deco. The verified run used USB tethering instead (phone `rndis0` `10.65.183.20/24`,
+  PC `10.65.183.36`).
+- **Installation**: the APK builds, but the test device (vivo, Android 16) rejects adb
+  installs with `INSTALL_FAILED_USER_RESTRICTED` until "Install via USB" is allowed
+  manually on the phone; `adb shell input` cannot accept the prompt. The verified run
+  executed the arm64 binary from `/data/local/tmp`, not the APK.
+- **Direction coverage**: only Windows client → Android server has been verified.
+  Android client → Windows server is still untested.
+- Never expose port 9100 to the public internet; keep the token out of logs and history.
+
 ## Scenarios and recorded metrics
 
 | Scenario | Meaning |
@@ -150,7 +203,9 @@ cargo test --workspace
 | `ocn-compute/` | Task DTOs, executor, deduplication, QUIC task server/client |
 | `ocn-node/` | Node binary and the `ocn-compute` real-device CLI |
 | `ocn-mind/` | Local inference runtime |
-| `artifacts/ms-real-device/` | Captured single-device validation logs and JSON reports |
+| `android/` | Android app shell, JNI bindings and arm64 libraries |
+| `artifacts/ms-real-device/` | Captured validation logs and JSON reports |
 | `PROJECT_STATUS.md` | Single source of truth for milestone and evidence status |
 
-Android sources are out of scope for these milestones and must not be modified.
+Android participates through MS-Android-Node. Do not change the wire protocol, B-2
+authentication, or TLS pinning from the Android side without updating the desktop nodes.

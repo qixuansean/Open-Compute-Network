@@ -15,7 +15,8 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Compute-Loopback | **COMPLETE** | 7/7 real-QUIC loopback tests pass |
 | Same-connection concurrency | **IMPLEMENTED** | Bounded spawn-per-stream + single-flight dedup; 7/7 new regression tests pass, see §7 |
 | MS-Resource-Isolation | **IMPLEMENTED** | Three admission layers (connection/node/global), shared per-node buckets, RAII permits; see §7.10 |
-| MS-Real-Device | **IN PROGRESS** | Server/client startup flow and full scenario suite verified on one host; dual-device execution pending a second Windows PC |
+| MS-Real-Device | **IN PROGRESS** | Windows + Android cross-device run verified (§5.1); two-Windows acceptance still pending |
+| MS-Android-Node | **PARTIAL** | arm64 node executes real tasks over QUIC; APK install blocked on the test device; Android→Windows direction unverified |
 
 ## 2. MS-Real-Device deliverables
 
@@ -148,6 +149,23 @@ Required evidence:
 
 Runbook: see the real-device section of [README.md](README.md).
 
+### 5.1 Windows → Android cross-device validation (2026-11-30)
+
+- Device: vivo 2404APC5FG, Android 16, arm64-v8a.
+- Server: `android-node-01`, identity in `/data/local/tmp/ocn_identities`, fingerprint
+  `2845100593a1cacfa0ed79b0d244c5e0c7f813be9c16f1d7014af1e8802fa4ea`.
+- Client: `windows-a-01` on the PC; server log confirms
+  `OCN_CLIENT_AUTHENTICATED peer=10.65.183.36:56209 peer_node_id=windows-a-01`, which is
+  the PC, not loopback.
+- Network: USB tethering (phone `rndis0` `10.65.183.20/24`, PC `10.65.183.36`). The Deco
+  mesh drops unicast IP traffic between Wi-Fi clients while ARP still resolves, so plain
+  Wi-Fi could not be used. Windows inbound UDP was temporarily allowed for the test.
+- Result: 16/16 tasks passed, connect 24.6 ms, 3,408,040 B in 1000.5 ms, 3.25 MiB/s;
+  duplicate replay, `INVALID_TASK` (5), and timeout plus recovery behaved as expected.
+- Evidence: `artifacts/ms-real-device/android-dual-device-report.json`.
+- Scope: this is Windows + Android, not the two-Windows MS-Real-Device acceptance.
+  Android as a client (Android → Windows) is still unverified.
+
 ## 6. Known behavior and risks
 
 - `TaskServer` runs each accepted stream in its own task. Admission is bounded by three
@@ -162,6 +180,13 @@ Runbook: see the real-device section of [README.md](README.md).
   (0 = none, 1 = invalid/expired/replayed challenge, 4 = proof mismatch). The server keeps
   a rejected connection alive for at most 5 s so the peer can read the result. The CLI
   exits non-zero when the B-2 connection or the peer authentication fails.
+- The Android app builds, but the test device rejects adb installs
+  (`INSTALL_FAILED_USER_RESTRICTED`) until "Install via USB" is enabled manually. The
+  verified Android run used the arm64 executable from `/data/local/tmp`.
+- The Deco mesh isolates Wi-Fi clients: ARP resolves but unicast UDP is dropped between
+  them. Cross-device tests must use USB tethering or a network without client isolation.
+- Windows firewall must allow inbound UDP for the chosen port; when Windows is the client,
+  replies arrive on an ephemeral port, so a port-9100 rule is not sufficient.
 
 ## 7. Same-connection concurrency: root cause, fix, and measurement
 
@@ -452,6 +477,20 @@ the minimum request timeout is 1 s, so no payload deterministically outlives its
 without injecting a slow executor.
 
 ## 8. Change log
+
+### 2026-11-30 — MS-Android-Node (partial) and cross-device evidence
+
+- `ocn-compute` gained an optional `android-jni` feature exposing
+  `OcnComputeNode.startServer/stopServer`; the arm64 build runs the real `TaskServer`
+  with the normal B-2 handshake.
+- Added the Android app shell (`OcnComputeNode.java`, status and token handling in
+  `MainActivity`) and rebuilt `libocn_core.so` / `libocn_compute.so`.
+- Verified Windows client → Android server over USB tethering: 16/16 tasks, 24.6 ms
+  connect, 3,408,040 B in 1000.5 ms. Evidence in
+  `artifacts/ms-real-device/android-dual-device-report.json`.
+- Documented the Deco Wi-Fi client isolation, the vivo USB-install restriction, and the
+  Windows inbound-firewall requirement. APK installation and the Android→Windows
+  direction remain unverified; no two-Windows claim is made.
 
 ### 2026-11-30 — B-3 auth error codes and CLI exit codes
 
