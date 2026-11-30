@@ -29,7 +29,18 @@ pub struct FabricHeartbeat {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub resources: ResourceSnapshot,
+    /// UDP port the compute server listens on; the peer's IP comes from the datagram.
+    #[serde(default = "default_listen_port")]
+    pub listen_port: u16,
+    /// Configured listen address. Unspecified hosts (`0.0.0.0`) fall back to the datagram
+    /// source address on the client side.
+    #[serde(default)]
+    pub listen_addr: String,
     pub sent_unix_ms: u64,
+}
+
+fn default_listen_port() -> u16 {
+    9100
 }
 
 /// Open the shared heartbeat socket and join the fabric multicast group.
@@ -62,12 +73,20 @@ pub async fn send_heartbeat(socket: &UdpSocket, heartbeat: &FabricHeartbeat) -> 
     Ok(())
 }
 
+/// Receive one heartbeat and the datagram source address.
+pub async fn recv_heartbeat_from(
+    socket: &UdpSocket,
+) -> anyhow::Result<(FabricHeartbeat, SocketAddr)> {
+    let mut buffer = [0u8; 8192];
+    let (len, from) = socket.recv_from(&mut buffer).await?;
+    let heartbeat = serde_json::from_slice(&buffer[..len])
+        .map_err(|error| anyhow::anyhow!("decode fabric heartbeat: {error}"))?;
+    Ok((heartbeat, from))
+}
+
 /// Receive one heartbeat from the fabric group.
 pub async fn recv_heartbeat(socket: &UdpSocket) -> anyhow::Result<FabricHeartbeat> {
-    let mut buffer = [0u8; 8192];
-    let (len, _from) = socket.recv_from(&mut buffer).await?;
-    serde_json::from_slice(&buffer[..len])
-        .map_err(|error| anyhow::anyhow!("decode fabric heartbeat: {error}"))
+    Ok(recv_heartbeat_from(socket).await?.0)
 }
 
 /// Point-in-time resource view of one node. Missing values stay `None`; callers must not
@@ -355,6 +374,8 @@ mod tests {
                 captured_unix_ms: 42,
             },
             sent_unix_ms: 43,
+            listen_port: 9100,
+            listen_addr: "0.0.0.0:9100".to_string(),
         };
         let encoded = serde_json::to_vec(&heartbeat).expect("encode");
         let decoded: FabricHeartbeat = serde_json::from_slice(&encoded).expect("decode");

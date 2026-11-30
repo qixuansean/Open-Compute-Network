@@ -178,6 +178,18 @@ still comes from the B-2 handshake and the persisted pairing file.
 Verified locally with two instances on one host (multicast loopback): mutual discovery,
 offline after the timeout, and rejoin after restart; registry state persists.
 
+The client can omit all three endpoint arguments to auto-select a paired node:
+
+```powershell
+.\target\release\ocn-compute.exe client --identity-dir "$env:TEMP\ocn_identities" --label auto
+```
+
+Discovery only considers nodes already recorded in `peers.json`; pair a node once with the
+explicit `--server`, `--server-node-id` and `--server-fingerprint` arguments first. The
+heartbeat supplies the address and the capability check only — the pinned fingerprint
+always comes from the pairing file. Unpaired or mismatched advertisements print
+`OCN_DISCOVERY_SKIPPED`.
+
 ## Scenarios and recorded metrics
 
 | Scenario | Meaning |

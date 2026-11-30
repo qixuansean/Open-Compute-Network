@@ -19,7 +19,7 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Android-Node | **PARTIAL** | arm64 node executes real tasks over QUIC; APK install blocked on the test device; Android→Windows direction unverified |
 | MS-Node-Management | **IN PROGRESS** | Pairing persistence (`peers.json`) implemented; registry, heartbeat, resource monitor and reputation pending |
 | MS-Offloadable-Workload | **IN PROGRESS** | Wire v2 `task_kind` + dispatch; only `batch_hash` implemented, unknown kinds rejected |
-| MS-Compute-Fabric | **IMPLEMENTED (registry/heartbeat)** | Multicast heartbeat + `registry.json` + offline detection verified on one host; scheduler/queue integration pending |
+| MS-Compute-Fabric | **IMPLEMENTED (registry/heartbeat/discovery)** | Heartbeat, registry, offline detection and client auto-selection verified on one host; scheduler/queue integration pending |
 
 ## 2. MS-Real-Device deliverables
 
@@ -488,6 +488,21 @@ the minimum request timeout is 1 s, so no payload deterministically outlives its
 without injecting a slow executor.
 
 ## 8. Change log
+
+### 2026-11-30 — MS-Compute-Fabric: client auto-selection
+
+- `FabricHeartbeat` now carries `listen_port` and `listen_addr`; clients resolve the
+  endpoint from the advertised address, or from the datagram source IP when the server
+  binds an unspecified host.
+- `ocn-compute client` accepts omitting `--server`, `--server-node-id` and
+  `--server-fingerprint` together: it waits for heartbeats (`--discover-timeout-secs`,
+  default 10) and selects the first node that is already paired and advertises
+  `workload:batch_hash`. Fingerprints still come from `peers.json`, never from the
+  heartbeat.
+- Verified locally: explicit pairing run, then a fully argument-free client run selected
+  `192.168.68.118:19700` and executed a task; an unpaired client skipped the node and
+  failed with a clear timeout message.
+- Scheduler/queue integration and multi-node selection policy are still pending.
 
 ### 2026-11-30 — MS-Compute-Fabric: heartbeat transport
 

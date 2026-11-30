@@ -28,9 +28,10 @@ use ocn_compute::server::{TaskClient, TaskServer};
 use ocn_core::identity::{get_pairing_store, init_pairing_store, save_pairing_store, NodeIdentity};
 use ocn_core::task_wire::{error_code, read_task_frame};
 use ocn_core::{
-    open_fabric_socket, platform_id, recv_heartbeat, send_heartbeat, ConnectionState,
-    FabricHeartbeat, NodeRecord, NodeRegistry, NodeStatus, QuicConnection, QuicTransport,
-    ResourceSnapshot, TaskRequestFrame, TaskResultFrame, Transport, FABRIC_GROUP, FABRIC_PORT,
+    open_fabric_socket, platform_id, recv_heartbeat, recv_heartbeat_from, send_heartbeat,
+    ConnectionState, FabricHeartbeat, NodeRecord, NodeRegistry, NodeStatus, QuicConnection,
+    QuicTransport, ResourceSnapshot, TaskRequestFrame, TaskResultFrame, Transport, FABRIC_GROUP,
+    FABRIC_PORT,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -92,17 +93,22 @@ struct ServerArgs {
 
 #[derive(Args, Debug)]
 struct ClientArgs {
-    /// Server address, for example 192.168.68.114:9100.
+    /// Server address. Omit together with the node id and fingerprint to auto-select a
+    /// paired node from fabric heartbeats.
     #[arg(long)]
-    server: String,
+    server: Option<String>,
 
     /// OCN node id of the server, obtained out-of-band.
     #[arg(long)]
-    server_node_id: String,
+    server_node_id: Option<String>,
 
     /// SHA-256 certificate fingerprint of the server, obtained out-of-band (64 hex chars).
     #[arg(long)]
-    server_fingerprint: String,
+    server_fingerprint: Option<String>,
+
+    /// How long discovery may wait for a paired node advertisement.
+    #[arg(long, default_value_t = 10)]
+    discover_timeout_secs: u64,
 
     /// OCN node id of this client.
     #[arg(long, default_value = "compute-a-01")]
@@ -182,6 +188,8 @@ async fn run_fabric(
     node_id: String,
     fingerprint: String,
     identity_dir: PathBuf,
+    listen_port: u16,
+    listen_addr: String,
 ) -> anyhow::Result<()> {
     let socket = open_fabric_socket(FABRIC_PORT)
         .await
@@ -216,6 +224,8 @@ async fn run_fabric(
                     fingerprint: fingerprint.clone(),
                     capabilities: vec!["workload:batch_hash".to_string()],
                     resources: ResourceSnapshot::collect(),
+                    listen_port,
+                    listen_addr: listen_addr.clone(),
                     sent_unix_ms: now_ms(),
                 };
                 let _ = send_heartbeat(&socket, &heartbeat).await;
@@ -298,8 +308,13 @@ async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
     let fabric_node_id = args.node_id.clone();
     let fabric_fingerprint = identity.fingerprint.clone();
     let fabric_dir = identity_dir.clone();
+    let fabric_port = socket.port();
+    let fabric_addr = socket.to_string();
     tokio::spawn(async move {
-        if let Err(error) = run_fabric(fabric_node_id, fabric_fingerprint, fabric_dir).await {
+        if let Err(error) =
+            run_fabric(fabric_node_id, fabric_fingerprint, fabric_dir, fabric_port, fabric_addr)
+                .await
+        {
             eprintln!("OCN_FABRIC_DISABLED {error:#}");
         }
     });
@@ -363,8 +378,90 @@ async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Resolve the server endpoint: explicit out-of-band arguments, or fabric discovery
+/// restricted to nodes already present in the local pairing file.
+async fn resolve_server(args: &ClientArgs) -> anyhow::Result<(String, String, String)> {
+    match (
+        &args.server,
+        &args.server_node_id,
+        &args.server_fingerprint,
+    ) {
+        (Some(server), Some(node_id), Some(fingerprint)) => {
+            Ok((server.clone(), node_id.clone(), fingerprint.clone()))
+        }
+        (None, None, None) => {
+            let (node_id, fingerprint, addr) =
+                discover_paired_peer(Duration::from_secs(args.discover_timeout_secs.max(1)))
+                    .await?;
+            println!("OCN_PEER_SELECTED node_id={} server={}", node_id, addr);
+            Ok((addr.to_string(), node_id, fingerprint))
+        }
+        _ => anyhow::bail!(
+            "--server, --server-node-id and --server-fingerprint must be supplied together, or all omitted for discovery"
+        ),
+    }
+}
+
+/// Wait for a heartbeat from a paired node that advertises `workload:batch_hash`.
+///
+/// The fingerprint is taken from the pairing store, never from the unauthenticated
+/// heartbeat, so discovery cannot silently pin an attacker's certificate.
+async fn discover_paired_peer(timeout: Duration) -> anyhow::Result<(String, String, SocketAddr)> {
+    let socket = open_fabric_socket(FABRIC_PORT)
+        .await
+        .context("open fabric socket for discovery")?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("no paired compute node advertised within the discovery timeout");
+        }
+        let received = tokio::time::timeout(remaining, recv_heartbeat_from(&socket)).await;
+        let (heartbeat, from) = match received {
+            Ok(Ok(value)) => value,
+            Ok(Err(_)) => continue,
+            Err(_) => anyhow::bail!("no paired compute node advertised within the discovery timeout"),
+        };
+        if !heartbeat
+            .capabilities
+            .iter()
+            .any(|capability| capability == "workload:batch_hash")
+        {
+            continue;
+        }
+        let pairing = {
+            let store = get_pairing_store()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store.check_pairing(&heartbeat.node_id, &heartbeat.fingerprint)
+        };
+        match pairing {
+            Some(true) => {
+                let addr = peer_address(&heartbeat, from);
+                return Ok((heartbeat.node_id, heartbeat.fingerprint, addr));
+            }
+            Some(false) => eprintln!(
+                "OCN_DISCOVERY_SKIPPED node_id={} reason=fingerprint-mismatch",
+                heartbeat.node_id
+            ),
+            None => eprintln!(
+                "OCN_DISCOVERY_SKIPPED node_id={} reason=unpaired",
+                heartbeat.node_id
+            ),
+        }
+    }
+}
+
+/// Prefer the advertised listen address unless it is unspecified; then use the datagram
+/// source IP with the advertised port.
+fn peer_address(heartbeat: &FabricHeartbeat, from: SocketAddr) -> SocketAddr {
+    match heartbeat.listen_addr.parse::<SocketAddr>() {
+        Ok(addr) if !addr.ip().is_unspecified() => addr,
+        _ => SocketAddr::new(from.ip(), heartbeat.listen_port),
+    }
+}
+
 async fn run_client(args: ClientArgs) -> anyhow::Result<()> {
-    validate_fingerprint(&args.server_fingerprint)?;
     let token = resolve_token(&args.token_env, args.token.as_deref())?;
     let identity_dir = args
         .identity_dir
@@ -375,6 +472,9 @@ async fn run_client(args: ClientArgs) -> anyhow::Result<()> {
     let pairing_file = identity_dir.join("peers.json");
     init_pairing_store(&pairing_file).context("load pairing store")?;
 
+    let (server, server_node_id, server_fingerprint) = resolve_server(&args).await?;
+    validate_fingerprint(&server_fingerprint)?;
+
     // Out-of-band trust anchor: only this exact (node_id, certificate fingerprint) pair
     // is accepted for the server. B-2 will reject anything else. The pair is persisted so
     // later runs keep the trust record after a restart.
@@ -382,13 +482,13 @@ async fn run_client(args: ClientArgs) -> anyhow::Result<()> {
         let mut store = get_pairing_store()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        store.add(&args.server_node_id, &args.server_fingerprint);
+        store.add(&server_node_id, &server_fingerprint);
     }
     save_pairing_store(&pairing_file).context("save pairing store")?;
 
     let transport = QuicTransport::new(
         identity.clone(),
-        Some(args.server_fingerprint.clone()),
+        Some(server_fingerprint.clone()),
         token,
         args.name,
         platform_id(),
@@ -399,7 +499,7 @@ async fn run_client(args: ClientArgs) -> anyhow::Result<()> {
     let connect_start = Instant::now();
     let handle = tokio::time::timeout(
         Duration::from_secs(args.connect_timeout_secs.max(1)),
-        transport.connect(&args.server),
+        transport.connect(&server),
     )
     .await
     .context("timed out waiting for the B-2 authenticated connection")?
@@ -412,7 +512,7 @@ async fn run_client(args: ClientArgs) -> anyhow::Result<()> {
 
     println!(
         "OCN_CLIENT_CONNECTED server={} server_node_id={} client_node_id={} connect_ms={:.3}",
-        args.server, args.server_node_id, args.node_id, connect_ms
+        server, server_node_id, args.node_id, connect_ms
     );
 
     let run_id = format!(
@@ -527,8 +627,8 @@ async fn run_client(args: ClientArgs) -> anyhow::Result<()> {
     let report = Report {
         label: args.label.clone(),
         host: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".to_string()),
-        server: args.server.clone(),
-        server_node_id: args.server_node_id.clone(),
+        server: server.clone(),
+        server_node_id: server_node_id.clone(),
         client_node_id: args.node_id.clone(),
         connect_ms,
         warmup_ms,
