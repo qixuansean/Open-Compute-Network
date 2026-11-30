@@ -4,14 +4,27 @@
 //! Each inbound QUIC bidirectional stream carries exactly one task request and one task
 //! result; no results are fabricated, every successful result is produced by the real
 //! executor and re-hashed independently by the client.
-
+//!
+//! Admission is bounded by three independent layers (per-node, per-connection, global).
+//! Every admitted stream owns one permit per layer through [`AdmissionGuard`], so permits
+//! are released on every exit path: completion, decode error, timeout, cancellation and
+//! connection shutdown.
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
 
 use ocn_core::task_wire::error_code;
+
+/// Default per-connection admission limit. Eight keeps the documented single-connection
+/// eight-way concurrency (and its measurements) valid.
+const DEFAULT_PER_CONNECTION_INFLIGHT: usize = 8;
+
+/// One shared admission bucket for peers that reach the task layer without an
+/// authenticated node id, so an empty identity can never bypass the node limit.
+const UNAUTHENTICATED_NODE_KEY: &str = "<unauthenticated>";
 use ocn_core::{QuicConnection, TaskRequestFrame, TaskResultFrame, TaskStream, TaskWireError};
 
 use crate::deduplication::{CacheCheckResult, TaskDeduplicationCache, TaskExecutionState};
@@ -28,18 +41,29 @@ pub struct TaskServer {
     idle_timeout: Duration,
     request_timeout: Duration,
     execution_count: AtomicU64,
-    /// Bounds how many task streams may be admitted at once, across all connections
-    /// served by this [`TaskServer`].
+    /// Global admission bound, across every connection served by this [`TaskServer`].
     inflight: Arc<Semaphore>,
     max_inflight: usize,
+    max_inflight_per_connection: usize,
+    /// `None` keeps the derived default: `max(global, per-connection)`.
+    max_inflight_per_node: Option<usize>,
+    /// Live per-node buckets, weakly held: the bucket dies with the last permit that
+    /// uses it, so closed connections cannot leave entries behind.
+    node_slots: Mutex<HashMap<String, Weak<Semaphore>>>,
     inflight_now: Arc<AtomicUsize>,
     peak_inflight: AtomicUsize,
 }
 
 impl TaskServer {
     /// Create a server that identifies itself as `node_id` in every result frame.
+    ///
+    /// Default limits:
+    ///   - Global: `available_parallelism()`
+    ///   - Per-connection: 8
+    ///   - Per-node: `max(global, 8)`, shared by all connections of one authenticated node
     pub fn new(node_id: impl Into<String>) -> Self {
         let max_inflight = default_max_inflight();
+        let max_inflight_per_connection = DEFAULT_PER_CONNECTION_INFLIGHT;
         Self {
             node_id: node_id.into(),
             cache: TaskDeduplicationCache::new(Duration::from_secs(300), 1024),
@@ -48,6 +72,9 @@ impl TaskServer {
             execution_count: AtomicU64::new(0),
             inflight: Arc::new(Semaphore::new(max_inflight)),
             max_inflight,
+            max_inflight_per_connection,
+            max_inflight_per_node: None,
+            node_slots: Mutex::new(HashMap::new()),
             inflight_now: Arc::new(AtomicUsize::new(0)),
             peak_inflight: AtomicUsize::new(0),
         }
@@ -60,7 +87,7 @@ impl TaskServer {
         self
     }
 
-    /// Bound how many task streams are admitted concurrently.
+    /// Bound how many task streams are admitted concurrently (global limit).
     ///
     /// At capacity the accept loop stops reading new streams, which applies QUIC
     /// backpressure instead of buffering unbounded work. Values below 1 are clamped to 1.
@@ -71,9 +98,33 @@ impl TaskServer {
         self
     }
 
-    /// Configured concurrent-admission limit.
+    /// Bound how many task streams one connection may have admitted at once.
+    pub fn with_max_inflight_per_connection(mut self, permits: usize) -> Self {
+        self.max_inflight_per_connection = permits.max(1);
+        self
+    }
+
+    /// Bound how many task streams one authenticated node may have admitted across all of
+    /// its connections. Defaults to `max(global, per-connection)`.
+    pub fn with_max_inflight_per_node(mut self, permits: usize) -> Self {
+        self.max_inflight_per_node = Some(permits.max(1));
+        self
+    }
+
+    /// Configured global concurrent-admission limit.
     pub fn max_inflight(&self) -> usize {
         self.max_inflight
+    }
+
+    /// Configured per-connection concurrent-admission limit.
+    pub fn max_inflight_per_connection(&self) -> usize {
+        self.max_inflight_per_connection
+    }
+
+    /// Effective per-node concurrent-admission limit.
+    pub fn max_inflight_per_node(&self) -> usize {
+        self.max_inflight_per_node
+            .unwrap_or_else(|| self.max_inflight.max(self.max_inflight_per_connection))
     }
 
     /// Highest number of task streams admitted at the same time since startup.
@@ -86,36 +137,103 @@ impl TaskServer {
         self.execution_count.load(Ordering::SeqCst)
     }
 
+    /// Number of live per-node buckets. Dead buckets of closed connections are pruned.
+    pub fn active_node_slots(&self) -> usize {
+        let mut slots = self.lock_node_slots();
+        slots.retain(|_, slot| slot.strong_count() > 0);
+        slots.len()
+    }
+
+    fn lock_node_slots(&self) -> MutexGuard<'_, HashMap<String, Weak<Semaphore>>> {
+        self.node_slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Shared bucket for one node. The bucket is held weakly, so it disappears with the
+    /// last connection or in-flight permit that uses it; dead entries are pruned on access.
+    fn node_slot(&self, key: &str) -> Arc<Semaphore> {
+        let mut slots = self.lock_node_slots();
+        slots.retain(|_, slot| slot.strong_count() > 0);
+        if let Some(existing) = slots.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let semaphore = Arc::new(Semaphore::new(self.max_inflight_per_node()));
+        slots.insert(key.to_string(), Arc::downgrade(&semaphore));
+        semaphore
+    }
+
+    /// Remove the bucket entry for `key` once no connection or permit holds it.
+    fn release_node_slot(&self, key: &str) {
+        let mut slots = self.lock_node_slots();
+        if slots.get(key).is_some_and(|slot| slot.strong_count() == 0) {
+            slots.remove(key);
+        }
+    }
+
     /// Serve task streams on one authenticated connection until it closes.
     ///
     /// Each accepted stream is handled in its own task, so a slow or stalled stream can
-    /// never delay a sibling stream on the same connection. Admission is bounded by
-    /// [`Self::with_max_inflight`]; while at capacity the loop stops accepting, which is
-    /// the intended backpressure. Separate connections are served by their own loops.
+    /// never delay a sibling stream on the same connection. Admission is bounded by three
+    /// layers — per-connection, per-node and global — and the effective limit is the most
+    /// restrictive one. A stream that cannot be admitted waits for a permit instead of
+    /// being failed or reset, and the loop always resumes, so a saturated peer can never
+    /// stop its own connection (or another peer's connection) permanently.
+    ///
+    /// Permits are acquired from the narrowest scope outwards: connection, then node,
+    /// then global. The global permit is taken last so a peer waiting for server-wide
+    /// capacity never holds a global permit that unrelated peers need, and a single
+    /// connection can never hoard node quota beyond its own connection limit.
+    ///
+    /// The per-connection bucket is local to this call and the per-node bucket is shared
+    /// weakly, so closing the connection drops both without leaving map entries behind.
     pub async fn serve_connection(self: &Arc<Self>, connection: &QuicConnection) {
+        let connection_limit = Arc::new(Semaphore::new(self.max_inflight_per_connection));
+        let node_key = node_key(&connection.peer_node_id);
+        let node_limit = self.node_slot(&node_key);
+
         loop {
             match connection.accept_task(self.idle_timeout).await {
                 Ok(Some(stream)) => {
-                    let permit = match self.inflight.clone().acquire_owned().await {
+                    let connection_permit = match connection_limit.clone().acquire_owned().await {
                         Ok(permit) => permit,
                         Err(_) => break,
                     };
-                    let guard = InflightGuard::new(permit, self.inflight_now.clone());
-                    let now = guard.observed();
-                    self.peak_inflight.fetch_max(now, Ordering::SeqCst);
+                    let node_permit = match node_limit.clone().acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    };
+                    let global_permit = match self.inflight.clone().acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    };
+
+                    let guard = AdmissionGuard::new(
+                        global_permit,
+                        connection_permit,
+                        node_permit,
+                        self.inflight_now.clone(),
+                    );
+                    self.peak_inflight.fetch_max(guard.observed(), Ordering::SeqCst);
 
                     let server = Arc::clone(self);
-                    tokio::spawn(async move {
-                        server.handle_stream(stream, guard).await;
-                    });
+                    tokio::spawn(async move { server.handle_stream(stream, guard).await });
                 }
                 Ok(None) => continue,
                 Err(_) => break,
             }
         }
+
+        drop(node_limit);
+        self.release_node_slot(&node_key);
     }
 
-    async fn handle_stream(&self, mut stream: TaskStream, permit: InflightGuard) {
+    /// Serve a single task stream on this connection.
+    ///
+    /// This reads the task request from the stream, executes it via the runtime,
+    /// and sends back the result frame. The `guard` owns one permit per admission layer
+    /// and is released on every exit path, including decode errors and cancellation.
+    async fn handle_stream(&self, mut stream: TaskStream, guard: AdmissionGuard) {
         let request = match stream.recv_request(self.request_timeout).await {
             Ok(request) => request,
             Err(error) => {
@@ -136,7 +254,7 @@ impl TaskServer {
         };
 
         let result = match request.validate() {
-            Ok(()) => self.execute_request(&request, permit).await,
+            Ok(()) => self.execute_request(&request, guard).await,
             Err(error) => TaskResultFrame::failure(
                 request.task_id.clone(),
                 &self.node_id,
@@ -148,10 +266,11 @@ impl TaskServer {
         let _ = stream.send_result(&result).await;
     }
 
+    /// Execute a task request with the given admission guard.
     async fn execute_request(
         &self,
         request: &TaskRequestFrame,
-        permit: InflightGuard,
+        guard: AdmissionGuard,
     ) -> TaskResultFrame {
         let descriptor = match descriptor_from_request(request) {
             Ok(descriptor) => descriptor,
@@ -170,12 +289,10 @@ impl TaskServer {
         let completions = self.cache.subscribe_completions();
 
         match self.cache.check_or_register(&descriptor).await {
-            Ok(CacheCheckResult::NewTask) => self.execute_new(descriptor, permit).await,
-            Ok(CacheCheckResult::Completed(result)) => {
-                result_to_frame(result, &self.node_id, true)
-            }
+            Ok(CacheCheckResult::NewTask) => self.execute_new(descriptor, guard).await,
+            Ok(CacheCheckResult::Completed(result)) => result_to_frame(result, &self.node_id, true),
             Ok(CacheCheckResult::AlreadyRunning) => {
-                self.await_duplicate(&descriptor, completions, permit).await
+                self.await_duplicate(&descriptor, completions, guard).await
             }
             Ok(CacheCheckResult::Failed(error)) => TaskResultFrame::failure(
                 request.task_id.clone(),
@@ -194,15 +311,14 @@ impl TaskServer {
 
     /// Single-flight: wait for the in-flight original, then serve its stored result.
     ///
-    /// The waiter's own `timeout_ms` is the wait budget. The permit is held while waiting
-    /// so a flood of duplicate requests cannot bypass the admission limit. The loop always
-    /// re-reads the cache before waiting again, so a lagged broadcast cannot end the wait
-    /// while the original is still running.
+    /// This is the only place where a request future may return `Pending` while the
+    /// actual work continues in the background. The guard is held for the whole wait, so
+    /// a duplicate flood cannot bypass any admission layer.
     async fn await_duplicate(
         &self,
         descriptor: &TaskDescriptor,
         mut completions: broadcast::Receiver<String>,
-        _permit: InflightGuard,
+        _guard: AdmissionGuard,
     ) -> TaskResultFrame {
         let key = descriptor.idempotency_key.clone();
         let deadline = Instant::now() + Duration::from_millis(descriptor.timeout_ms);
@@ -241,7 +357,7 @@ impl TaskServer {
                 );
             }
 
-            tokio::time::timeout(remaining, async {
+            let _ = tokio::time::timeout(remaining, async {
                 loop {
                     match completions.recv().await {
                         Ok(completed_key) if completed_key == key => return,
@@ -257,10 +373,16 @@ impl TaskServer {
         }
     }
 
+    /// Execute a new task, store its result, and return the result frame.
+    ///
+    /// This runs the task in a blocking thread via `spawn_blocking`, with a timeout.
+    /// If the timeout expires, the task keeps running in the background and the whole
+    /// admission guard (all three permits) is moved into a reaper task that waits for
+    /// the actual completion, so a timed-out task cannot free capacity it still uses.
     async fn execute_new(
         &self,
         descriptor: TaskDescriptor,
-        permit: InflightGuard,
+        guard: AdmissionGuard,
     ) -> TaskResultFrame {
         let idempotency_key = descriptor.idempotency_key.clone();
         let task_id = descriptor.task_id.clone();
@@ -270,11 +392,10 @@ impl TaskServer {
 
         match tokio::time::timeout(timeout, &mut execution).await {
             Err(_) => {
-                // The blocking closure cannot be cancelled. Keep the admission permit
-                // accounted for in a reaper until the real work actually ends, so a
-                // timed-out task cannot free capacity it is still consuming.
+                // The blocking closure cannot be cancelled. Keep every admission permit
+                // accounted for in a reaper until the real work actually ends.
                 tokio::spawn(async move {
-                    let _permit = permit;
+                    let _guard = guard;
                     let _ = execution.await;
                 });
                 self.cache
@@ -313,21 +434,31 @@ impl TaskServer {
     }
 }
 
-/// Admitted-stream permit that keeps the in-flight gauge accurate.
+/// One admitted stream: one permit per admission layer plus the in-flight gauge.
 ///
-/// Moving this into the timeout reaper is what keeps a detached `spawn_blocking`
-/// execution accounted for after its request future has returned.
-struct InflightGuard {
-    _permit: OwnedSemaphorePermit,
+/// All three permits are owned here, so every exit path releases them exactly once:
+/// normal completion, decode/validation failure, duplicate wait, execution timeout
+/// (moved into the reaper) and task cancellation when the connection closes.
+struct AdmissionGuard {
+    _global: OwnedSemaphorePermit,
+    _connection: OwnedSemaphorePermit,
+    _node: OwnedSemaphorePermit,
     current: Arc<AtomicUsize>,
     observed: usize,
 }
 
-impl InflightGuard {
-    fn new(permit: OwnedSemaphorePermit, current: Arc<AtomicUsize>) -> Self {
+impl AdmissionGuard {
+    fn new(
+        global: OwnedSemaphorePermit,
+        connection: OwnedSemaphorePermit,
+        node: OwnedSemaphorePermit,
+        current: Arc<AtomicUsize>,
+    ) -> Self {
         let observed = current.fetch_add(1, Ordering::SeqCst) + 1;
         Self {
-            _permit: permit,
+            _global: global,
+            _connection: connection,
+            _node: node,
             current,
             observed,
         }
@@ -338,9 +469,18 @@ impl InflightGuard {
     }
 }
 
-impl Drop for InflightGuard {
+impl Drop for AdmissionGuard {
     fn drop(&mut self) {
         self.current.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Admission key for a peer. Every peer without an authenticated node id shares one
+/// bucket, so a missing `peer_node_id` can never bypass the per-node limit.
+fn node_key(peer_node_id: &Option<String>) -> String {
+    match peer_node_id {
+        Some(id) if !id.is_empty() => id.clone(),
+        _ => UNAUTHENTICATED_NODE_KEY.to_string(),
     }
 }
 
@@ -439,4 +579,38 @@ fn runtime_error_code(error: &RuntimeError) -> u32 {
 
 fn unknown_task_id() -> String {
     "unknown".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_limits_keep_eight_way_concurrency() {
+        let server = TaskServer::new("limits-default");
+        assert!(
+            server.max_inflight_per_connection() >= 8,
+            "default per-connection limit must keep the documented eight-way concurrency"
+        );
+        assert!(server.max_inflight_per_node() >= 8);
+        assert!(server.max_inflight_per_node() >= server.max_inflight_per_connection());
+    }
+
+    #[test]
+    fn explicit_limits_are_reported() {
+        let server = TaskServer::new("limits-explicit")
+            .with_max_inflight(16)
+            .with_max_inflight_per_connection(3)
+            .with_max_inflight_per_node(5);
+        assert_eq!(server.max_inflight(), 16);
+        assert_eq!(server.max_inflight_per_connection(), 3);
+        assert_eq!(server.max_inflight_per_node(), 5);
+    }
+
+    #[test]
+    fn unauthenticated_peers_do_not_get_a_bypass_bucket() {
+        assert_eq!(node_key(&None), UNAUTHENTICATED_NODE_KEY);
+        assert_eq!(node_key(&Some(String::new())), UNAUTHENTICATED_NODE_KEY);
+        assert_eq!(node_key(&Some("node-a".to_string())), "node-a");
+    }
 }
