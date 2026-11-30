@@ -3,6 +3,9 @@ name = "ocn-compute"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 async-trait = "0.1"
@@ -11,6 +14,10 @@ tokio = { version = "1.0", features = ["full"] }
 sha2 = "0.10"
 anyhow = "1.0"
 ocn-core = { path = "../ocn-core" }
+jni = { version = "0.21", optional = true }
+
+[features]
+android-jni = ["dep:jni"]
 
 [dev-dependencies]
 quinn = "0.11"

@@ -5,6 +5,8 @@ pub mod engine;
 pub mod dispatcher;
 pub mod deduplication;
 pub mod server;
+#[cfg(feature = "android-jni")]
+pub mod android_jni;
 
 pub use task::*;
 pub use resource_manager::*;

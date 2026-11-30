@@ -5,19 +5,26 @@ import android.content.Context;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.WindowManager;
 import android.widget.TextView;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.FileWriter;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.MulticastSocket;
 import java.net.NetworkInterface;
 import java.nio.ByteBuffer;
+import java.security.SecureRandom;
 import java.util.Enumeration;
 
 public class MainActivity extends Activity {
     private static final String TAG = "OCN";
     private static final int MULTICAST_PORT = 5353;
     private static final String MULTICAST_GROUP = "224.0.0.251";
+    private static final String COMPUTE_NODE_ID = "android-node-01";
+    private static final int COMPUTE_PORT = 9100;
 
     private WifiManager.MulticastLock multicastLock;
     private volatile boolean listening = true;
@@ -26,6 +33,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         TextView textView = new TextView(this);
         textView.setTextSize(18);
@@ -38,13 +46,18 @@ public class MainActivity extends Activity {
             String jniResult = node.stringFromJNI();
 
             String storagePath = getFilesDir().getAbsolutePath();
+            String computeStatus = startComputeNode();
 
             String displayText = "=== OCN Android Node Native Engine ===\n\n"
                     + "JNI Result: " + jniResult + "\n"
                     + "Storage Dir: " + storagePath + "\n\n"
-                    + "Status: OCN_JNI_CALL_SUCCESS verified on POCO M6.\n"
-                    + "\nDiscovery: Bidirectional mDNS active.";
+                    + "Compute: " + computeStatus + "\n"
+                    + "Node ID: " + COMPUTE_NODE_ID + "\n"
+                    + "Port: " + COMPUTE_PORT + "\n"
+                    + "Wi-Fi IP: " + getWifiIpAddress() + "\n\n"
+                    + "Discovery: Bidirectional mDNS active.";
             textView.setText(displayText);
+            Log.i(TAG, "OCN_COMPUTE_STATUS " + computeStatus);
         } catch (Throwable e) {
             Log.e(TAG, "JNI Runtime Error: " + e.getMessage(), e);
             textView.setText("Failed to invoke OCN Core Native Method: " + e.getMessage());
@@ -53,9 +66,47 @@ public class MainActivity extends Activity {
         setContentView(textView);
     }
 
+    private String startComputeNode() throws Exception {
+        File identityDir = new File(getFilesDir(), "identities");
+        if (!identityDir.exists() && !identityDir.mkdirs()) {
+            return "{\"ok\":false,\"error\":\"cannot create identity dir\"}";
+        }
+        String token = loadOrCreateToken();
+        String status = OcnComputeNode.startServer(
+                identityDir.getAbsolutePath(), COMPUTE_NODE_ID, COMPUTE_PORT, token);
+        try (FileWriter writer = new FileWriter(new File(getFilesDir(), "status.json"))) {
+            writer.write(status);
+        }
+        return status;
+    }
+
+    private String loadOrCreateToken() throws Exception {
+        File tokenFile = new File(getFilesDir(), "pairing_token.txt");
+        if (tokenFile.isFile()) {
+            byte[] existing = java.nio.file.Files.readAllBytes(tokenFile.toPath());
+            return new String(existing, "UTF-8").trim();
+        }
+        byte[] random = new byte[32];
+        new SecureRandom().nextBytes(random);
+        StringBuilder builder = new StringBuilder(random.length * 2);
+        for (byte value : random) {
+            builder.append(String.format("%02x", value));
+        }
+        String token = builder.toString();
+        try (FileOutputStream output = new FileOutputStream(tokenFile)) {
+            output.write(token.getBytes("UTF-8"));
+        }
+        return token;
+    }
+
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        try {
+            OcnComputeNode.stopServer();
+        } catch (Throwable e) {
+            Log.w(TAG, "stopServer failed: " + e.getMessage());
+        }
         listening = false;
         if (multicastSocket != null) {
             try {
