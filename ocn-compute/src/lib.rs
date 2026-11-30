@@ -4,6 +4,7 @@ pub mod runtime;
 pub mod engine;
 pub mod dispatcher;
 pub mod deduplication;
+pub mod npc_ai;
 pub mod queue;
 pub mod workload;
 pub mod server;

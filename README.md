@@ -163,6 +163,16 @@ This is the extension point for offloadable workloads: a new workload must defin
 input validation and result-verification policy. Hash comparison is only valid for
 deterministic outputs; AI or physics workloads need explicit acceptance rules instead.
 
+Implemented kinds:
+
+| Kind | Name | Payload → result |
+|---|---|---|
+| 1 | `batch_hash` | arbitrary bytes → same bytes + SHA-256 |
+| 16 | `npc_ai` | `{"width":w,"height":h,"grid":"..#..","agents":[{"start":[x,y],"goal":[x,y]}]}` → `{"distances":[n,...]}` (`-1` = unreachable) |
+
+`npc_ai` is deterministic (BFS), so the client can re-run the same algorithm to verify the
+result instead of trusting the server.
+
 ## Compute fabric (local network)
 
 `ocn-compute server` advertises a heartbeat on UDP multicast `239.255.42.99:53530` every
@@ -202,15 +212,17 @@ the next ready task, discovers a paired node, executes it and records the outcom
 
 ```powershell
 .\target\release\ocn-compute.exe enqueue --queue .\queue.json --task-id job-1 --payload "hello" --priority 5
-.\target\release\ocn-compute.exe drain --queue .\queue.json --identity-dir "$env:TEMP\ocn_identities" --discover-timeout-secs 10
+.\target\release\ocn-compute.exe enqueue --queue .\queue.json --task-id npc-1 --workload-kind 16 --payload-file .\npc.json
+.\target\release\ocn-compute.exe drain --queue .\queue.json --identity-dir "$env:TEMP\ocn_identities" --discover-timeout-secs 10 --workers 3
 ```
 
 Ordering is higher priority first, then older `created_unix_ms`, then task id. A lease hides
 a task until it expires (`--lease-secs`, default 60), so a crashed worker cannot strand it.
 Failures increment `attempts` and retry until `max_attempts` (3) with exponential backoff
 (2 s, 4 s, 8 s, ... capped at 60 s); a task waiting for its backoff is left pending for a
-later `drain`. Drain is sequential, and the worker identity directory must already contain
-`peers.json`.
+later `drain`. Drain discovers nodes once, then runs `--workers` concurrent workers against
+them. The worker identity directory must already contain `peers.json`; use `--payload-file`
+for binary or quote-sensitive payloads.
 
 ## Scenarios and recorded metrics
 

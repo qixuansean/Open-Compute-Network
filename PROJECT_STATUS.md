@@ -18,9 +18,9 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Real-Device | **IN PROGRESS** | Windows + Android cross-device run verified (§5.1); two-Windows acceptance still pending |
 | MS-Android-Node | **PARTIAL** | arm64 node executes real tasks over QUIC; APK install blocked on the test device; Android→Windows direction unverified |
 | MS-Node-Management | **IN PROGRESS** | Pairing persistence (`peers.json`) implemented; registry, heartbeat, resource monitor and reputation pending |
-| MS-Offloadable-Workload | **IN PROGRESS** | Wire v2 `task_kind` + dispatch; only `batch_hash` implemented, unknown kinds rejected |
+| MS-Offloadable-Workload | **IMPLEMENTED (batch_hash, npc_ai)** | Wire v2 `task_kind`; server dispatch by workload; `npc_ai` deterministic BFS workload verified over QUIC and through the queue |
 | MS-Compute-Fabric | **IMPLEMENTED (registry/heartbeat/discovery/ranking)** | Heartbeat, registry, offline detection, client discovery, candidate ranking and failover verified on one host; queue and preemption pending |
-| MS-Task-Queue | **PARTIAL** | Persistent priority queue, leases, exponential backoff and the `drain` loop verified; concurrent workers and server-side queue pending |
+| MS-Task-Queue | **PARTIAL** | Persistent priority queue, leases, exponential backoff, concurrent `drain` workers verified; server-side queue pending |
 
 ## 2. MS-Real-Device deliverables
 
@@ -489,6 +489,18 @@ the minimum request timeout is 1 s, so no payload deterministically outlives its
 without injecting a slow executor.
 
 ## 8. Change log
+
+### 2026-11-30 — Concurrent drain workers and the `npc_ai` workload
+
+- `ocn-compute drain --workers N`: discovery happens once, then N workers share the queue
+  through an async mutex; each worker leases, executes and records its own task.
+- New workload kind `16 = npc_ai`: deterministic BFS pathfinding over a JSON grid, with
+  input validation and a re-computable result. `TaskType::NpcAi` dispatches through
+  `runtime::execute_task`.
+- `enqueue --payload-file` accepts binary or quote-sensitive payloads.
+- Verified: 6 tasks drained by 3 workers in priority order with `pending=0`; an `npc_ai`
+  task executed through the queue; a loopback test asserts the distances result.
+- Remaining: server-side queue, retry across discovery failures, GPU probe.
 
 ### 2026-11-30 — Queue backoff and CPU-load-aware ranking
 

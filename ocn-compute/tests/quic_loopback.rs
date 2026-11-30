@@ -228,6 +228,28 @@ async fn quic_loopback_rejects_unknown_workload_kind() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quic_loopback_executes_npc_ai_workload() {
+    let server_id = unique_node("srv-npc");
+    let client_id = unique_node("cli-npc");
+    let (addr, fingerprint, _server) = spawn_compute_server(&server_id).await;
+    let handle = connect_client(addr, &server_id, &fingerprint, &client_id).await;
+    let connection = handle.as_quic().expect("quic connection");
+
+    let payload = br#"{"width":3,"height":3,"grid":".........",
+        "agents":[{"start":[0,0],"goal":[2,2]}]}"#
+        .to_vec();
+    let request = TaskRequestFrame::new_with_kind("task-npc", payload, 5_000, 16);
+    let result = TaskClient::new(connection)
+        .execute(&request)
+        .await
+        .expect("npc_ai execution");
+
+    assert!(result.success, "{:?}", result.error_msg);
+    let parsed: serde_json::Value = serde_json::from_slice(&result.result).expect("json result");
+    assert_eq!(parsed["distances"][0], 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quic_loopback_duplicate_task_is_not_reexecuted() {
     let server_id = unique_node("srv-dup");
     let client_id = unique_node("cli-dup");

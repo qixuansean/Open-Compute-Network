@@ -6,10 +6,14 @@
 
 use ocn_core::task_wire::TASK_KIND_BATCH_HASH;
 
+/// Wire id of the deterministic NPC pathfinding workload.
+pub const TASK_KIND_NPC_AI: u16 = 16;
+
 /// Stable workload ids carried by `TaskRequestFrame.task_kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkloadKind {
     BatchHash,
+    NpcAi,
     Unknown(u16),
 }
 
@@ -18,6 +22,7 @@ impl WorkloadKind {
     pub fn from_wire(kind: u16) -> Self {
         match kind {
             TASK_KIND_BATCH_HASH => Self::BatchHash,
+            TASK_KIND_NPC_AI => Self::NpcAi,
             other => Self::Unknown(other),
         }
     }
@@ -26,19 +31,21 @@ impl WorkloadKind {
     pub fn wire_id(self) -> u16 {
         match self {
             Self::BatchHash => TASK_KIND_BATCH_HASH,
+            Self::NpcAi => TASK_KIND_NPC_AI,
             Self::Unknown(other) => other,
         }
     }
 
     /// Whether this build can execute the kind.
     pub fn is_supported(self) -> bool {
-        matches!(self, Self::BatchHash)
+        matches!(self, Self::BatchHash | Self::NpcAi)
     }
 
     /// Stable name used in logs and capability advertising.
     pub fn name(self) -> &'static str {
         match self {
             Self::BatchHash => "batch_hash",
+            Self::NpcAi => "npc_ai",
             Self::Unknown(_) => "unknown",
         }
     }

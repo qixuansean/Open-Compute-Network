@@ -13,6 +13,7 @@ pub const MAX_DEADLINE_OFFSET_MS: u64 = 86400_000; // 24 hours from now
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum TaskType {
     BatchHash,
+    NpcAi,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

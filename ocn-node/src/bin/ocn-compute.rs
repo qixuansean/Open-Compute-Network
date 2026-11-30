@@ -163,8 +163,12 @@ struct EnqueueArgs {
     task_id: String,
 
     /// Task payload as UTF-8 text.
+    #[arg(long, required_unless_present = "payload_file", conflicts_with = "payload_file")]
+    payload: Option<String>,
+
+    /// Task payload read from a file (binary safe).
     #[arg(long)]
-    payload: String,
+    payload_file: Option<PathBuf>,
 
     /// Higher priorities run first.
     #[arg(long, default_value_t = 0)]
@@ -178,7 +182,7 @@ struct EnqueueArgs {
     workload_kind: u16,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 struct DrainArgs {
     /// Queue file to drain.
     #[arg(long)]
@@ -209,6 +213,10 @@ struct DrainArgs {
 
     #[arg(long, default_value_t = 20)]
     connect_timeout_secs: u64,
+
+    /// Concurrent queue workers.
+    #[arg(long, default_value_t = 1)]
+    workers: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -288,7 +296,10 @@ async fn run_fabric(
                 let heartbeat = FabricHeartbeat {
                     node_id: node_id.clone(),
                     fingerprint: fingerprint.clone(),
-                    capabilities: vec!["workload:batch_hash".to_string()],
+                    capabilities: vec![
+                        "workload:batch_hash".to_string(),
+                        "workload:npc_ai".to_string(),
+                    ],
                     resources: ResourceSnapshot::collect(),
                     listen_port,
                     listen_addr: listen_addr.clone(),
@@ -1297,10 +1308,17 @@ impl Recorder {
 }
 
 fn run_enqueue(args: EnqueueArgs) -> anyhow::Result<()> {
+    let payload = match (&args.payload, &args.payload_file) {
+        (Some(text), None) => text.clone().into_bytes(),
+        (None, Some(path)) => std::fs::read(path)
+            .with_context(|| format!("read payload file {}", path.display()))?,
+        _ => anyhow::bail!("provide exactly one of --payload or --payload-file"),
+    };
+
     let mut queue = TaskQueue::load(&args.queue).context("load task queue")?;
     let task = QueuedTask::new(
         args.task_id.clone(),
-        args.payload.into_bytes(),
+        payload,
         args.workload_kind,
         args.priority,
         args.timeout_ms,
@@ -1330,29 +1348,87 @@ async fn run_drain(args: DrainArgs) -> anyhow::Result<()> {
     let pairing_file = identity_dir.join("peers.json");
     init_pairing_store(&pairing_file).context("load pairing store")?;
 
+    let candidates = std::sync::Arc::new(
+        discover_paired_peers(Duration::from_secs(args.discover_timeout_secs.max(1))).await?,
+    );
+    if candidates.is_empty() {
+        anyhow::bail!("no paired compute node advertised within the discovery timeout");
+    }
+
+    let queue = std::sync::Arc::new(tokio::sync::Mutex::new(
+        TaskQueue::load(&args.queue).context("load task queue")?,
+    ));
+
+    let workers = args.workers.max(1);
+    let mut handles = Vec::with_capacity(workers);
+    for index in 0..workers {
+        let worker_args = args.clone();
+        let worker_identity = identity.clone();
+        let worker_token = token.clone();
+        let worker_queue = queue.clone();
+        let worker_candidates = candidates.clone();
+        handles.push(tokio::spawn(async move {
+            drain_worker(
+                index,
+                worker_args,
+                worker_identity,
+                worker_token,
+                worker_queue,
+                worker_candidates,
+            )
+            .await
+        }));
+    }
+
+    let mut completed = 0u32;
+    let mut failed_attempts = 0u32;
+    for handle in handles {
+        let (worker_completed, worker_failed) = handle.await.context("queue worker panicked")??;
+        completed += worker_completed;
+        failed_attempts += worker_failed;
+    }
+
+    let queue = queue.lock().await;
+    println!(
+        "OCN_QUEUE_DRAINED completed={} failed_attempts={} pending={}",
+        completed,
+        failed_attempts,
+        queue.pending_count()
+    );
+    Ok(())
+}
+
+async fn drain_worker(
+    worker: usize,
+    args: DrainArgs,
+    identity: NodeIdentity,
+    token: String,
+    queue: std::sync::Arc<tokio::sync::Mutex<TaskQueue>>,
+    candidates: std::sync::Arc<Vec<PeerCandidate>>,
+) -> anyhow::Result<(u32, u32)> {
     let mut completed = 0u32;
     let mut failed_attempts = 0u32;
 
     loop {
-        let queue = TaskQueue::load(&args.queue).context("load task queue")?;
-        let now = now_ms();
-        let Some(task) = queue.next_ready(now).cloned() else {
-            break;
+        let task = {
+            let mut guard = queue.lock().await;
+            let now = now_ms();
+            let Some(task) = guard.next_ready(now).cloned() else {
+                break;
+            };
+            guard.lease(
+                &task.task_id,
+                now.saturating_add(args.lease_secs.saturating_mul(1000)),
+            );
+            guard.save(&args.queue).context("save task queue")?;
+            task
         };
 
-        let mut leased = queue;
-        leased.lease(
-            &task.task_id,
-            now.saturating_add(args.lease_secs.saturating_mul(1000)),
-        );
-        leased.save(&args.queue).context("save task queue")?;
         println!(
-            "OCN_QUEUE_LEASED task_id={} priority={} attempts={}",
-            task.task_id, task.priority, task.attempts
+            "OCN_QUEUE_LEASED worker={} task_id={} priority={} attempts={}",
+            worker, task.task_id, task.priority, task.attempts
         );
 
-        let candidates =
-            discover_paired_peers(Duration::from_secs(args.discover_timeout_secs.max(1))).await?;
         let request = TaskRequestFrame::new_with_kind(
             task.task_id.clone(),
             task.payload.clone(),
@@ -1361,7 +1437,7 @@ async fn run_drain(args: DrainArgs) -> anyhow::Result<()> {
         );
 
         let mut succeeded = false;
-        for candidate in &candidates {
+        for candidate in candidates.iter() {
             let transport = QuicTransport::new(
                 identity.clone(),
                 Some(candidate.fingerprint.clone()),
@@ -1386,8 +1462,8 @@ async fn run_drain(args: DrainArgs) -> anyhow::Result<()> {
             match TaskClient::new(connection).execute(&request).await {
                 Ok(result) if result.success => {
                     println!(
-                        "OCN_QUEUE_COMPLETED task_id={} node_id={} execution_ms={}",
-                        task.task_id, candidate.node_id, result.execution_time_ms
+                        "OCN_QUEUE_COMPLETED worker={} task_id={} node_id={} execution_ms={}",
+                        worker, task.task_id, candidate.node_id, result.execution_time_ms
                     );
                     succeeded = true;
                     break;
@@ -1405,36 +1481,29 @@ async fn run_drain(args: DrainArgs) -> anyhow::Result<()> {
             }
         }
 
-        let mut queue = TaskQueue::load(&args.queue).context("reload task queue")?;
+        let mut guard = queue.lock().await;
         if succeeded {
-            queue.complete(&task.task_id);
+            guard.complete(&task.task_id);
             completed += 1;
         } else {
-            let state = queue.fail(&task.task_id, now_ms());
+            let state = guard.fail(&task.task_id, now_ms());
             failed_attempts += 1;
             println!(
-                "OCN_QUEUE_RETRY task_id={} state={:?} attempts={}",
+                "OCN_QUEUE_RETRY worker={} task_id={} state={:?} attempts={}",
+                worker,
                 task.task_id,
                 state,
-                queue
+                guard
                     .get(&task.task_id)
                     .map(|entry| entry.attempts)
                     .unwrap_or(0)
             );
         }
-        queue.save(&args.queue).context("save task queue")?;
+        guard.save(&args.queue).context("save task queue")?;
     }
 
-    let queue = TaskQueue::load(&args.queue).context("load task queue")?;
-    println!(
-        "OCN_QUEUE_DRAINED completed={} failed_attempts={} pending={}",
-        completed,
-        failed_attempts,
-        queue.pending_count()
-    );
-    Ok(())
+    Ok((completed, failed_attempts))
 }
-
 fn owned_connection(connection: &QuicConnection) -> QuicConnection {
     QuicConnection {
         connection: connection.connection.clone(),

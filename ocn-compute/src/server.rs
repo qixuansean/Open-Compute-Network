@@ -28,7 +28,7 @@ const UNAUTHENTICATED_NODE_KEY: &str = "<unauthenticated>";
 use ocn_core::{QuicConnection, TaskRequestFrame, TaskResultFrame, TaskStream, TaskWireError};
 
 use crate::deduplication::{CacheCheckResult, TaskDeduplicationCache, TaskExecutionState};
-use crate::runtime::{ComputeExecutor, RuntimeError};
+use crate::runtime::RuntimeError;
 use crate::task::{
     ExecutionResult, ResourceRequirements, TaskDescriptor, TaskStatus, TaskType,
     MAX_DEADLINE_OFFSET_MS,
@@ -384,7 +384,8 @@ impl TaskServer {
         let task_id = descriptor.task_id.clone();
         let timeout = Duration::from_millis(descriptor.timeout_ms);
 
-        let mut execution = tokio::task::spawn_blocking(move || ComputeExecutor::execute(&descriptor));
+        let mut execution =
+            tokio::task::spawn_blocking(move || crate::runtime::execute_task(&descriptor));
 
         match tokio::time::timeout(timeout, &mut execution).await {
             Err(_) => {
@@ -521,6 +522,7 @@ fn descriptor_from_request(request: &TaskRequestFrame) -> Result<TaskDescriptor,
     let workload = WorkloadKind::from_wire(request.task_kind);
     let task_type = match workload {
         WorkloadKind::BatchHash => TaskType::BatchHash,
+        WorkloadKind::NpcAi => TaskType::NpcAi,
         WorkloadKind::Unknown(kind) => {
             return Err((
                 error_code::UNSUPPORTED_TASK,

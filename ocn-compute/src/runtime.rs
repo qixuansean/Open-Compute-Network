@@ -22,9 +22,10 @@ impl ComputeExecutor {
 
         let start = Instant::now();
 
-        // Only BatchHash is supported
+        // Only BatchHash is handled here; other workloads dispatch before reaching this.
         match task.task_type {
             crate::task::TaskType::BatchHash => Self::execute_batch_hash(task, start),
+            crate::task::TaskType::NpcAi => Err(RuntimeError::UnsupportedTaskType),
         }
     }
 
@@ -51,6 +52,14 @@ impl ComputeExecutor {
         res.validate().map_err(|e| RuntimeError::ExecutionFailed(format!("Result validation failed: {:?}", e)))?;
 
         Ok(res)
+    }
+}
+
+/// Dispatch a descriptor to the executor for its workload type.
+pub fn execute_task(task: &TaskDescriptor) -> Result<ExecutionResult, RuntimeError> {
+    match task.task_type {
+        crate::task::TaskType::BatchHash => ComputeExecutor::execute(task),
+        crate::task::TaskType::NpcAi => crate::npc_ai::execute_task(task),
     }
 }
 
