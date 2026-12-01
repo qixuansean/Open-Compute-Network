@@ -26,6 +26,7 @@ use anyhow::Context;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ocn_compute::npc_ai;
+use ocn_compute::checkpoint::TaskCheckpoint;
 use ocn_compute::queue::{QueuedTask, TaskQueue};
 use ocn_compute::server::{TaskClient, TaskServer};
 use ocn_core::identity::{get_pairing_store, init_pairing_store, save_pairing_store, NodeIdentity};
@@ -71,6 +72,8 @@ enum Command {
     Shard(ShardArgs),
     /// Compare local execution against one remote node.
     Bench(BenchArgs),
+    /// Run the same task on several nodes and report whether their results agree.
+    Audit(AuditArgs),
 }
 
 #[derive(Args, Debug)]
@@ -114,6 +117,10 @@ struct ServerArgs {
     /// Extra peer address (ip:53530) for heartbeats when multicast is blocked.
     #[arg(long = "fabric-peer")]
     fabric_peers: Vec<String>,
+
+    /// Local UDP port for fabric heartbeats (default 53530).
+    #[arg(long, default_value_t = 53530)]
+    fabric_port: u16,
 }
 
 #[derive(Args, Debug)]
@@ -134,6 +141,10 @@ struct ClientArgs {
     /// How long discovery may wait for a paired node advertisement.
     #[arg(long, default_value_t = 10)]
     discover_timeout_secs: u64,
+
+    /// Local UDP port for fabric discovery (default 53530).
+    #[arg(long, default_value_t = 53530)]
+    fabric_port: u16,
 
     /// OCN node id of this client.
     #[arg(long, default_value = "compute-a-01")]
@@ -231,6 +242,10 @@ struct DrainArgs {
     #[arg(long, default_value_t = 10)]
     discover_timeout_secs: u64,
 
+    /// Local UDP port for fabric discovery (default 53530).
+    #[arg(long, default_value_t = 53530)]
+    fabric_port: u16,
+
     /// Lease duration before a task may be retried.
     #[arg(long, default_value_t = 60)]
     lease_secs: u64,
@@ -266,6 +281,10 @@ struct CoordinatorArgs {
     #[arg(long, default_value_t = 10)]
     discover_timeout_secs: u64,
 
+    /// Local UDP port for fabric discovery (default 53530).
+    #[arg(long, default_value_t = 53530)]
+    fabric_port: u16,
+
     #[arg(long, default_value_t = 60)]
     lease_secs: u64,
 
@@ -298,6 +317,7 @@ impl CoordinatorArgs {
             token_env: self.token_env.clone(),
             token: self.token.clone(),
             discover_timeout_secs: self.discover_timeout_secs,
+            fabric_port: self.fabric_port,
             lease_secs: self.lease_secs,
             connect_timeout_secs: self.connect_timeout_secs,
             workers: self.workers,
@@ -306,10 +326,51 @@ impl CoordinatorArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-struct BenchArgs {
-    /// npc_ai payload JSON to use for both runs.
+struct AuditArgs {
+    /// npc_ai payload JSON sent unchanged to every audited node.
     #[arg(long)]
     payload_file: PathBuf,
+
+    /// Node to audit as NODE_ID@ADDR@FINGERPRINT (repeatable).
+    #[arg(long = "peer", value_name = "NODE@ADDR@FINGERPRINT")]
+    peers: Vec<String>,
+
+    #[arg(long)]
+    identity_dir: Option<PathBuf>,
+
+    #[arg(long, default_value = "audit-client")]
+    node_id: String,
+
+    #[arg(long, default_value = "OCN-Audit")]
+    name: String,
+
+    #[arg(long, default_value = DEFAULT_ENV_TOKEN)]
+    token_env: String,
+
+    #[arg(long)]
+    token: Option<String>,
+
+    #[arg(long, default_value_t = 20)]
+    connect_timeout_secs: u64,
+
+    /// How many times each node executes the payload.
+    #[arg(long, default_value_t = 1)]
+    samples: usize,
+
+    /// Fraction of samples the majority result must reach to satisfy quorum.
+    #[arg(long, default_value_t = 0.66)]
+    quorum: f64,
+}
+
+#[derive(Args, Debug, Clone)]
+struct BenchArgs {
+    /// npc_ai payload JSON; repeat for a size/payload matrix.
+    #[arg(long = "payload-file", required = true)]
+    payload_files: Vec<PathBuf>,
+
+    /// Explicit node as NODE_ID@ADDR@FINGERPRINT; repeat to benchmark several nodes.
+    #[arg(long = "peer", value_name = "NODE@ADDR@FINGERPRINT")]
+    peers: Vec<String>,
 
     #[arg(long, default_value_t = 5)]
     iterations: usize,
@@ -331,6 +392,10 @@ struct BenchArgs {
 
     #[arg(long, default_value_t = 10)]
     discover_timeout_secs: u64,
+
+    /// Local UDP port for fabric discovery (default 53530).
+    #[arg(long, default_value_t = 53530)]
+    fabric_port: u16,
 
     #[arg(long, default_value_t = 20)]
     connect_timeout_secs: u64,
@@ -363,6 +428,10 @@ struct ShardArgs {
 
     #[arg(long, default_value_t = 10)]
     discover_timeout_secs: u64,
+
+    /// Local UDP port for fabric discovery (default 53530).
+    #[arg(long, default_value_t = 53530)]
+    fabric_port: u16,
 
     #[arg(long, default_value_t = 20)]
     connect_timeout_secs: u64,
@@ -415,6 +484,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Coordinator(args) => run_coordinator(args).await,
         Command::Shard(args) => run_shard(args).await,
         Command::Bench(args) => run_bench(args).await,
+        Command::Audit(args) => run_audit(args).await,
     }
 }
 
@@ -425,8 +495,9 @@ async fn run_fabric(
     listen_port: u16,
     listen_addr: String,
     peers: Vec<SocketAddr>,
+    fabric_port: u16,
 ) -> anyhow::Result<()> {
-    let socket = open_fabric_socket(FABRIC_PORT)
+    let socket = open_fabric_socket(fabric_port)
         .await
         .context("bind fabric heartbeat socket")?;
     let registry_path = identity_dir.join("registry.json");
@@ -436,12 +507,26 @@ async fn run_fabric(
         "OCN_FABRIC_READY node_id={} group={} port={} registry={}",
         node_id,
         FABRIC_GROUP,
-        FABRIC_PORT,
+        fabric_port,
         registry_path.display()
     );
 
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
     let mut learned: std::collections::HashSet<SocketAddr> = std::collections::HashSet::new();
+    let seed_path = identity_dir.join("fabric_seeds.json");
+    let mut seeds: Vec<SocketAddr> = peers.clone();
+    if let Ok(bytes) = std::fs::read(&seed_path) {
+        if let Ok(saved) = serde_json::from_slice::<Vec<String>>(&bytes) {
+            for entry in saved {
+                if let Ok(addr) = entry.parse::<SocketAddr>() {
+                    if !seeds.contains(&addr) {
+                        seeds.push(addr);
+                    }
+                }
+            }
+        }
+    }
+    let _ = save_fabric_seeds(&seed_path, &seeds);
     loop {
         enum Event {
             Tick,
@@ -467,8 +552,21 @@ async fn run_fabric(
                     listen_addr: listen_addr.clone(),
                     sent_unix_ms: now_ms(),
                 };
-                let _ = send_heartbeat(&socket, &heartbeat).await;
-                for peer in &peers {
+                let _ = send_heartbeat_to(
+                    &socket,
+                    &heartbeat,
+                    SocketAddr::from((FABRIC_GROUP, FABRIC_PORT)),
+                )
+                .await;
+                if fabric_port != FABRIC_PORT {
+                    let _ = send_heartbeat_to(
+                        &socket,
+                        &heartbeat,
+                        SocketAddr::from((FABRIC_GROUP, fabric_port)),
+                    )
+                    .await;
+                }
+                for peer in &seeds {
                     let _ = send_heartbeat_to(&socket, &heartbeat, *peer).await;
                 }
                 for peer in &learned {
@@ -484,8 +582,10 @@ async fn run_fabric(
                 }
             }
             Event::Heartbeat(Some((heartbeat, from))) => {
-                if learned.len() < 32 {
-                    learned.insert(from);
+                if learned.len() < 32 && learned.insert(from) && !seeds.contains(&from) {
+                    seeds.push(from);
+                    let _ = save_fabric_seeds(&seed_path, &seeds);
+                    println!("OCN_FABRIC_SEED_LEARNED peer={from}");
                 }
                 if heartbeat.node_id != node_id {
                     let record = NodeRecord {
@@ -521,6 +621,12 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn save_fabric_seeds(path: &std::path::Path, seeds: &[SocketAddr]) -> anyhow::Result<()> {
+    let encoded: Vec<String> = seeds.iter().map(|addr| addr.to_string()).collect();
+    std::fs::write(path, serde_json::to_vec_pretty(&encoded)?)?;
+    Ok(())
 }
 
 async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
@@ -576,6 +682,7 @@ async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
             fabric_port,
             fabric_addr,
             fabric_peers,
+            args.fabric_port,
         )
         .await
         {
@@ -711,7 +818,7 @@ async fn resolve_candidates(
         (None, None, None) => {
             let timeout = Duration::from_secs(args.discover_timeout_secs.max(1));
             let candidates = rank_candidates_with_history(
-                discover_paired_peers(timeout, node_id, fingerprint).await?,
+                discover_paired_peers(timeout, node_id, fingerprint, args.fabric_port).await?,
                 identity_dir,
             );
             if candidates.is_empty() {
@@ -743,8 +850,9 @@ async fn discover_paired_peers(
     timeout: Duration,
     node_id: &str,
     fingerprint: &str,
+    fabric_port: u16,
 ) -> anyhow::Result<Vec<PeerCandidate>> {
-    let socket = open_fabric_socket(FABRIC_PORT)
+    let socket = open_fabric_socket(fabric_port)
         .await
         .context("open fabric socket for discovery")?;
 
@@ -1607,6 +1715,7 @@ async fn run_drain(args: DrainArgs) -> anyhow::Result<()> {
             Duration::from_secs(args.discover_timeout_secs.max(1)),
             &args.node_id,
             &identity.fingerprint,
+            args.fabric_port,
         )
         .await?,
         &identity_dir,
@@ -1840,6 +1949,7 @@ async fn run_coordinator(args: CoordinatorArgs) -> anyhow::Result<()> {
                     Duration::from_secs(args.discover_timeout_secs.max(1)),
                     &args.node_id,
                     &identity.fingerprint,
+                    args.fabric_port,
                 )
                 .await?;
                 if candidates.is_empty() {
@@ -2104,24 +2214,6 @@ async fn respond(
     Ok(())
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-struct ShardCheckpoint {
-    results: std::collections::BTreeMap<usize, Vec<u8>>,
-}
-
-fn save_shard_checkpoint(
-    path: &std::path::Path,
-    checkpoint: &ShardCheckpoint,
-) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    std::fs::write(path, serde_json::to_vec_pretty(checkpoint)?)?;
-    Ok(())
-}
-
 async fn run_shard(args: ShardArgs) -> anyhow::Result<()> {
     let payload = std::fs::read(&args.payload_file)
         .with_context(|| format!("read payload file {}", args.payload_file.display()))?;
@@ -2142,6 +2234,7 @@ async fn run_shard(args: ShardArgs) -> anyhow::Result<()> {
                 Duration::from_secs(args.discover_timeout_secs.max(1)),
                 &args.node_id,
                 &identity.fingerprint,
+                args.fabric_port,
             )
             .await?,
             &identity_dir,
@@ -2183,21 +2276,12 @@ async fn run_shard(args: ShardArgs) -> anyhow::Result<()> {
     let mut verified = 0usize;
     let mut skipped = 0usize;
     let mut checkpoint = match &args.checkpoint {
-        Some(path) if path.exists() => {
-            let bytes = std::fs::read(path)
-                .with_context(|| format!("read checkpoint {}", path.display()))?;
-            if bytes.is_empty() {
-                ShardCheckpoint::default()
-            } else {
-                serde_json::from_slice(&bytes)
-                    .with_context(|| format!("parse checkpoint {}", path.display()))?
-            }
-        }
-        _ => ShardCheckpoint::default(),
+        Some(path) => TaskCheckpoint::load(path)?,
+        None => TaskCheckpoint::default(),
     };
 
     for (index, part) in parts.iter().enumerate() {
-        if let Some(cached) = checkpoint.results.get(&index).cloned() {
+        if let Some(cached) = checkpoint.get(index).map(|cached| cached.to_vec()) {
             npc_ai::verify(part, &cached)
                 .map_err(|error| anyhow::anyhow!("cached shard {index}: {error}"))?;
             results.push(cached);
@@ -2205,54 +2289,81 @@ async fn run_shard(args: ShardArgs) -> anyhow::Result<()> {
             continue;
         }
 
-        let candidate = &candidates[index % candidates.len()];
-        let transport = QuicTransport::new(
-            identity.clone(),
-            Some(candidate.fingerprint.clone()),
-            token.clone(),
-            args.name.clone(),
-            platform_id(),
-            0,
-            vec![],
-        );
-        let handle = tokio::time::timeout(
-            Duration::from_secs(args.connect_timeout_secs.max(1)),
-            transport.connect(&candidate.addr.to_string()),
-        )
-        .await
-        .context("timed out connecting to shard node")?
-        .with_context(|| format!("connect to shard node {}", candidate.node_id))?;
-        let connection = handle
-            .as_quic()
-            .ok_or_else(|| anyhow::anyhow!("transport did not return a QUIC connection"))?;
+        let request_id = format!("shard-{index}-{}", now_ms());
+        let mut outcome: Option<(PeerCandidate, Vec<u8>)> = None;
+        let mut last_error: Option<anyhow::Error> = None;
 
-        let request = TaskRequestFrame::new_with_kind(
-            format!("shard-{index}-{}", now_ms()),
-            part.clone(),
-            15_000,
-            16,
-        );
-        let result = TaskClient::new(connection)
-            .execute(&request)
-            .await
-            .with_context(|| format!("execute shard {index} on {}", candidate.node_id))?;
-        if !result.success {
-            anyhow::bail!(
-                "shard {index} failed on {}: {:?}",
-                candidate.node_id,
-                result.error_msg
+        for offset in 0..candidates.len() {
+            let candidate = &candidates[(index + offset) % candidates.len()];
+            let transport = QuicTransport::new(
+                identity.clone(),
+                Some(candidate.fingerprint.clone()),
+                token.clone(),
+                args.name.clone(),
+                platform_id(),
+                0,
+                vec![],
             );
+            let attempt: anyhow::Result<Vec<u8>> = async {
+                let handle = tokio::time::timeout(
+                    Duration::from_secs(args.connect_timeout_secs.max(1)),
+                    transport.connect(&candidate.addr.to_string()),
+                )
+                .await
+                .context("timed out connecting to shard node")?
+                .with_context(|| format!("connect to shard node {}", candidate.node_id))?;
+                let connection = handle
+                    .as_quic()
+                    .ok_or_else(|| anyhow::anyhow!("transport did not return a QUIC connection"))?;
+                let request = TaskRequestFrame::new_with_kind(
+                    request_id.clone(),
+                    part.clone(),
+                    15_000,
+                    16,
+                );
+                let result = TaskClient::new(connection)
+                    .execute(&request)
+                    .await
+                    .with_context(|| format!("execute shard {index} on {}", candidate.node_id))?;
+                if !result.success {
+                    anyhow::bail!(
+                        "shard {index} failed on {}: {:?}",
+                        candidate.node_id,
+                        result.error_msg
+                    );
+                }
+                npc_ai::verify(part, &result.result)
+                    .map_err(|error| anyhow::anyhow!("shard {index}: {error}"))?;
+                Ok(result.result)
+            }
+            .await;
+
+            match attempt {
+                Ok(result) => {
+                    outcome = Some((candidate.clone(), result));
+                    break;
+                }
+                Err(error) => {
+                    println!(
+                        "OCN_SHARD_RETRY part={index} node={} error={error:#}",
+                        candidate.node_id
+                    );
+                    last_error = Some(error);
+                }
+            }
         }
 
-        npc_ai::verify(part, &result.result)
-            .map_err(|error| anyhow::anyhow!("shard {index}: {error}"))?;
+        let Some((candidate, result)) = outcome else {
+            return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no shard candidate")));
+        };
+
         verified += 1;
         nodes.insert(candidate.node_id.clone());
-        checkpoint.results.insert(index, result.result.clone());
+        checkpoint.insert(index, result.clone());
         if let Some(path) = &args.checkpoint {
-            save_shard_checkpoint(path, &checkpoint)?;
+            checkpoint.save(path)?;
         }
-        results.push(result.result);
+        results.push(result);
     }
 
     let merged = npc_ai::merge_results(&results).map_err(anyhow::Error::msg)?;
@@ -2270,19 +2381,144 @@ async fn run_shard(args: ShardArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_bench(args: BenchArgs) -> anyhow::Result<()> {
+async fn run_audit(args: AuditArgs) -> anyhow::Result<()> {
     let payload = std::fs::read(&args.payload_file)
         .with_context(|| format!("read payload file {}", args.payload_file.display()))?;
     npc_ai::execute(&payload).map_err(anyhow::Error::msg)?;
-    let iterations = args.iterations.max(1);
 
-    let mut local = Vec::with_capacity(iterations);
-    for _ in 0..iterations {
-        let start = Instant::now();
-        npc_ai::execute(&payload).map_err(anyhow::Error::msg)?;
-        local.push(elapsed_ms(start));
+    if args.peers.is_empty() {
+        anyhow::bail!("audit needs at least one --peer NODE@ADDR@FINGERPRINT");
     }
 
+    let token = resolve_token(&args.token_env, args.token.as_deref())?;
+    let identity_dir = args
+        .identity_dir
+        .clone()
+        .unwrap_or_else(default_identity_dir);
+    let identity = NodeIdentity::load_or_generate(&args.node_id, &identity_dir)
+        .context("load or generate audit identity")?;
+    let pairing_file = identity_dir.join("peers.json");
+    init_pairing_store(&pairing_file).context("load pairing store")?;
+
+    let mut candidates = Vec::new();
+    {
+        let mut store = get_pairing_store()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for peer in &args.peers {
+            let mut parts = peer.split('@');
+            let (Some(node_id), Some(addr), Some(fingerprint)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                anyhow::bail!("invalid --peer '{peer}', expected NODE_ID@ADDR@FINGERPRINT");
+            };
+            validate_fingerprint(fingerprint)?;
+            store.add(node_id, fingerprint);
+            candidates.push(PeerCandidate {
+                node_id: node_id.to_string(),
+                fingerprint: fingerprint.to_string(),
+                addr: addr
+                    .parse::<SocketAddr>()
+                    .with_context(|| format!("invalid --peer address '{addr}'"))?,
+                resources: ResourceSnapshot::default(),
+            });
+        }
+    }
+    save_pairing_store(&pairing_file).context("save pairing store")?;
+
+    let samples = args.samples.max(1);
+    let mut all: Vec<(String, Vec<u8>)> = Vec::new();
+    for candidate in &candidates {
+        let mut node_results: Vec<Vec<u8>> = Vec::with_capacity(samples);
+        for sample in 0..samples {
+            let transport = QuicTransport::new(
+                identity.clone(),
+                Some(candidate.fingerprint.clone()),
+                token.clone(),
+                args.name.clone(),
+                platform_id(),
+                0,
+                vec![],
+            );
+            let handle = tokio::time::timeout(
+                Duration::from_secs(args.connect_timeout_secs.max(1)),
+                transport.connect(&candidate.addr.to_string()),
+            )
+            .await
+            .with_context(|| format!("timed out connecting to {}", candidate.node_id))?
+            .with_context(|| format!("connect to {}", candidate.node_id))?;
+            let connection = handle
+                .as_quic()
+                .ok_or_else(|| anyhow::anyhow!("transport did not return a QUIC connection"))?;
+            let request = TaskRequestFrame::new_with_kind(
+                format!("audit-{}-{}-{sample}", candidate.node_id, now_ms()),
+                payload.clone(),
+                60_000,
+                16,
+            );
+            let result = TaskClient::new(connection)
+                .execute(&request)
+                .await
+                .with_context(|| format!("audit task on {}", candidate.node_id))?;
+            if !result.success {
+                anyhow::bail!(
+                    "node {} rejected the audit task: {:?}",
+                    candidate.node_id,
+                    result.error_msg
+                );
+            }
+            node_results.push(result.result);
+        }
+
+        let mut distinct = std::collections::BTreeSet::new();
+        for result in &node_results {
+            distinct.insert(result.clone());
+        }
+        let verified = node_results
+            .iter()
+            .filter(|result| npc_ai::verify(&payload, result).is_ok())
+            .count();
+        println!(
+            "OCN_AUDIT_NODE node_id={} samples={} distinct={} verified={}/{}",
+            candidate.node_id,
+            node_results.len(),
+            distinct.len(),
+            verified,
+            node_results.len()
+        );
+        for result in node_results {
+            all.push((candidate.node_id.clone(), result));
+        }
+    }
+
+    let mut counts: std::collections::BTreeMap<Vec<u8>, usize> =
+        std::collections::BTreeMap::new();
+    for (_, result) in &all {
+        *counts.entry(result.clone()).or_insert(0) += 1;
+    }
+    let total = all.len();
+    let (majority_bytes, majority_votes) = counts
+        .iter()
+        .max_by_key(|(_, count)| **count)
+        .map(|(result, count)| (result.len(), *count))
+        .unwrap_or((0, 0));
+    let quorum = majority_votes as f64 / total.max(1) as f64;
+    println!(
+        "OCN_AUDIT_SUMMARY nodes={} samples_per_node={} total_samples={} distinct={} majority_votes={} quorum={:.2} quorum_met={} consensus={} majority_bytes={}",
+        candidates.len(),
+        samples,
+        total,
+        counts.len(),
+        majority_votes,
+        quorum,
+        quorum >= args.quorum,
+        if counts.len() == 1 { "equal" } else { "diverged" },
+        majority_bytes
+    );
+    Ok(())
+}
+
+async fn run_bench(args: BenchArgs) -> anyhow::Result<()> {
     let token = resolve_token(&args.token_env, args.token.as_deref())?;
     let identity_dir = args
         .identity_dir
@@ -2293,74 +2529,130 @@ async fn run_bench(args: BenchArgs) -> anyhow::Result<()> {
     let pairing_file = identity_dir.join("peers.json");
     init_pairing_store(&pairing_file).context("load pairing store")?;
 
-    let candidates = rank_candidates_with_history(
-        discover_paired_peers(
-            Duration::from_secs(args.discover_timeout_secs.max(1)),
-            &args.node_id,
-            &identity.fingerprint,
+    let candidates = if args.peers.is_empty() {
+        rank_candidates_with_history(
+            discover_paired_peers(
+                Duration::from_secs(args.discover_timeout_secs.max(1)),
+                &args.node_id,
+                &identity.fingerprint,
+                args.fabric_port,
+            )
+            .await?,
+            &identity_dir,
         )
-        .await?,
-        &identity_dir,
-    );
-    let Some(candidate) = candidates.first() else {
-        anyhow::bail!("no paired compute node advertised within the discovery timeout");
-    };
-
-    let transport = QuicTransport::new(
-        identity.clone(),
-        Some(candidate.fingerprint.clone()),
-        token,
-        args.name.clone(),
-        platform_id(),
-        0,
-        vec![],
-    );
-    let handle = tokio::time::timeout(
-        Duration::from_secs(args.connect_timeout_secs.max(1)),
-        transport.connect(&candidate.addr.to_string()),
-    )
-    .await
-    .context("timed out connecting to bench node")?
-    .context("connect to bench node")?;
-    let connection = handle
-        .as_quic()
-        .ok_or_else(|| anyhow::anyhow!("transport did not return a QUIC connection"))?;
-
-    let run_id = now_ms();
-    let mut remote = Vec::with_capacity(iterations);
-    for index in 0..iterations {
-        let request = TaskRequestFrame::new_with_kind(
-            format!("bench-{run_id}-{index}"),
-            payload.clone(),
-            30_000,
-            16,
-        );
-        let start = Instant::now();
-        let result = TaskClient::new(connection)
-            .execute(&request)
-            .await
-            .context("bench task")?;
-        if !result.success {
-            anyhow::bail!("bench task rejected: {:?}", result.error_msg);
+    } else {
+        let mut explicit = Vec::with_capacity(args.peers.len());
+        {
+            let mut store = get_pairing_store()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for peer in &args.peers {
+                let mut parts = peer.split('@');
+                let (Some(node_id), Some(addr), Some(fingerprint)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    anyhow::bail!("invalid --peer '{peer}', expected NODE_ID@ADDR@FINGERPRINT");
+                };
+                validate_fingerprint(fingerprint)?;
+                store.add(node_id, fingerprint);
+                explicit.push(PeerCandidate {
+                    node_id: node_id.to_string(),
+                    fingerprint: fingerprint.to_string(),
+                    addr: addr
+                        .parse::<SocketAddr>()
+                        .with_context(|| format!("invalid --peer address '{addr}'"))?,
+                    resources: ResourceSnapshot::default(),
+                });
+            }
         }
-        npc_ai::verify(&payload, &result.result).map_err(anyhow::Error::msg)?;
-        remote.push(elapsed_ms(start));
+        save_pairing_store(&pairing_file).context("save pairing store")?;
+        explicit
+    };
+    if candidates.is_empty() {
+        anyhow::bail!("no paired compute node advertised within the discovery timeout");
     }
 
-    let local_median = median(&mut local);
-    let remote_median = median(&mut remote);
+    let iterations = args.iterations.max(1);
+    let mut rows = 0usize;
+    for candidate in &candidates {
+        let transport = QuicTransport::new(
+            identity.clone(),
+            Some(candidate.fingerprint.clone()),
+            token.clone(),
+            args.name.clone(),
+            platform_id(),
+            0,
+            vec![],
+        );
+        let handle = tokio::time::timeout(
+            Duration::from_secs(args.connect_timeout_secs.max(1)),
+            transport.connect(&candidate.addr.to_string()),
+        )
+        .await
+        .with_context(|| format!("timed out connecting to {}", candidate.node_id))?
+        .with_context(|| format!("connect to {}", candidate.node_id))?;
+        let connection = handle
+            .as_quic()
+            .ok_or_else(|| anyhow::anyhow!("transport did not return a QUIC connection"))?;
+
+        for payload_path in &args.payload_files {
+            let payload = std::fs::read(payload_path)
+                .with_context(|| format!("read payload file {}", payload_path.display()))?;
+            npc_ai::execute(&payload).map_err(anyhow::Error::msg)?;
+
+            let mut local = Vec::with_capacity(iterations);
+            for _ in 0..iterations {
+                let start = Instant::now();
+                npc_ai::execute(&payload).map_err(anyhow::Error::msg)?;
+                local.push(elapsed_ms(start));
+            }
+
+            let run_id = now_ms();
+            let mut remote = Vec::with_capacity(iterations);
+            for index in 0..iterations {
+                let request = TaskRequestFrame::new_with_kind(
+                    format!("bench-{run_id}-{index}"),
+                    payload.clone(),
+                    30_000,
+                    16,
+                );
+                let start = Instant::now();
+                let result = TaskClient::new(connection)
+                    .execute(&request)
+                    .await
+                    .with_context(|| format!("bench task on {}", candidate.node_id))?;
+                if !result.success {
+                    anyhow::bail!("bench task rejected: {:?}", result.error_msg);
+                }
+                npc_ai::verify(&payload, &result.result).map_err(anyhow::Error::msg)?;
+                remote.push(elapsed_ms(start));
+            }
+
+            let local_median = median(&mut local);
+            let remote_median = median(&mut remote);
+            println!(
+                "OCN_BENCH_ROW payload_bytes={} iterations={} node_id={} local_ms={:.3} remote_ms={:.3} speedup={:.2}",
+                payload.len(),
+                iterations,
+                candidate.node_id,
+                local_median,
+                remote_median,
+                if remote_median > 0.0 {
+                    local_median / remote_median
+                } else {
+                    0.0
+                }
+            );
+            rows += 1;
+        }
+    }
+
     println!(
-        "OCN_BENCH payload_bytes={} iterations={} node_id={} local_ms={:.3} remote_ms={:.3} speedup={:.2} local_min={:.3} local_max={:.3} remote_min={:.3} remote_max={:.3}",
-        payload.len(),
-        iterations,
-        candidate.node_id,
-        local_median,
-        remote_median,
-        if remote_median > 0.0 { local_median / remote_median } else { 0.0 },
-        local.iter().cloned().fold(f64::INFINITY, f64::min),
-        local.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-        remote.iter().cloned().fold(f64::INFINITY, f64::min),
-        remote.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+        "OCN_BENCH_MATRIX rows={} payloads={} nodes={} iterations={}",
+        rows,
+        args.payload_files.len(),
+        candidates.len(),
+        iterations
     );
     Ok(())
 }

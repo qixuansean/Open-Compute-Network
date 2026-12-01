@@ -293,18 +293,39 @@ merges the distances in order, and verifies the merged result against a full loc
 ```
 
 `--checkpoint .\shard-cp.json` saves every completed part; a later run with the same file
-skips those parts and reports `skipped_parts`.
+skips those parts and reports `skipped_parts`. If a part fails on one node, the runner
+retries the next candidate (`OCN_SHARD_RETRY`) before giving up.
 
 ## Benchmark (local vs remote)
 
 ```powershell
-.\target\release\ocn-compute.exe bench --payload-file .\npc.json --iterations 5 --identity-dir "$env:TEMP\ocn_identities"
-# OCN_BENCH payload_bytes=168 iterations=5 node_id=srv-a local_ms=0.013 remote_ms=0.967 speedup=0.01 ...
+.\target\release\ocn-compute.exe bench `
+  --payload-file .\npc-small.json --payload-file .\npc-large.json `
+  --iterations 5 --identity-dir "$env:TEMP\ocn_identities" `
+  --peer "win-a@10.0.0.10:9300@<fp>" --peer "wsl-a@10.0.0.11:9310@<fp>"
+# OCN_BENCH_ROW payload_bytes=168 iterations=5 node_id=win-a local_ms=0.022 remote_ms=1.124 speedup=0.02
+# OCN_BENCH_MATRIX rows=4 payloads=2 nodes=2 iterations=5
 ```
 
-The command reports medians and min/max for local execution and one remote node. Small
-payloads are dominated by network and handshake cost; do not claim a speedup without a
-payload and topology where the measurement shows one.
+The command reports a row per payload × node with local/remote medians. Small payloads are
+dominated by network and handshake cost; do not claim a speedup without a payload and
+topology where the measurement shows one.
+
+## Result audit (multi-node agreement)
+
+```powershell
+ocn-compute.exe audit --payload-file .\npc.json `
+  --peer "win-a@10.0.0.10:9300@<fp>" --peer "wsl-a@10.0.0.11:9310@<fp>"
+# OCN_AUDIT_SUMMARY nodes=2 agree=2 consensus=equal ...
+```
+
+`audit` sends the identical payload to every named node and reports how many results are
+byte-identical, plus the majority size. `--samples N` executes the payload N times per node,
+and `--quorum 0.66` marks whether the majority reaches the requested fraction. Today
+`npc_ai` and `batch_hash` are deterministic and must agree.
+
+Fabric seeds (`fabric_seeds.json`) persist explicit `--fabric-peer` entries and learned
+peers, so a restarted node re-announces itself without repeating the seed flags.
 
 ## Scenarios and recorded metrics
 

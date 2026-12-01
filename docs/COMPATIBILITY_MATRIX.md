@@ -27,7 +27,7 @@ Each run: real QUIC + B-2 authentication + `small` task + client-side result re-
 | 1 | Windows → Windows | `10.130.231.66:9301` | 37.5 ms | 1.4 ms | pass |
 | 2 | Windows → WSL | `127.0.0.1:9311` | 14.8 ms | 1.2 ms | pass |
 | 3 | Windows → Android | `10.130.231.139:9321` | 15.6 ms | 2.8 ms | pass |
-| 4 | WSL → Windows | `127.0.0.1:9301` | 33.6 ms | — | pass |
+| 4 | WSL → Windows | `127.0.0.1:9301` | 33.6 ms | 1.0 ms | pass |
 | 5 | WSL → WSL | `127.0.0.1:9311` | 35.4 ms | 1.7 ms | pass |
 | 6 | WSL → Android | `10.130.231.139:9321` | 35.4 ms | 3.2 ms | pass |
 | 7 | Android → Windows | `10.130.231.66:9301` | 13.0 ms | 2.3 ms | pass |
@@ -74,7 +74,42 @@ Three clients submitted at the same time to three different nodes:
 - `shard --peer NODE@ADDR@FINGERPRINT` was added so multi-node runs do not depend on
   discovery.
 
-## 6. Reproduce
+## 6. Repeatability (2026-12-01, second run)
+
+| Pair | Iterations | Passed | Notes |
+|---|---|---|---|
+| Windows ↔ Windows | 20 alternating | 20/20 | two independent processes, separate identity dirs |
+| Linux ↔ Linux (WSL) | 20 alternating | 20/20 | two independent processes |
+| Windows → Linux | 10 | 10/10 | `127.0.0.1` path |
+| Linux → Windows | 10 | 10/10 | `127.0.0.1` path |
+| Multi-node audit | 3 nodes | 3/3 equal | Windows ×2 + WSL, identical 23-byte result |
+
+Discovery: after a first manual seed, `fabric_seeds.json` persists peers; restarted WSL and
+Windows nodes rediscovered each other with no seed flags (registry shows the cross entries).
+
+## 7. Android APK (installed build)
+
+The installed APK (`org.opencompute.network`, foreground service) was validated on the same
+device that previously ran the CLI binary:
+
+| Check | Result |
+|---|---|
+| `adb install -r app-debug.apk` | Success |
+| Node status | `{"ok":true,"node_id":"android-node-01","fingerprint":"69a8…b592","port":9100}` |
+| Windows → APK | pass, connect 15.3 ms, task 1.4 ms |
+| WSL → APK | pass, connect 34.0 ms, task 1.2 ms |
+| Background (HOME intent, service alive) | pass |
+| `am force-stop` → submit | rejected |
+| Relaunch → submit | pass, connect 14.4 ms |
+| 10 repeated Windows → APK submissions | 10/10 |
+| 3-node audit (Windows + WSL + APK) | 3/3 equal, 23-byte result |
+| 3-node shard (6 agents, 3 parts) | `verified_parts=3 merged_verified=true` |
+
+Note: the APK exposes the server role only; Android-as-client runs from the CLI binary.
+The APK uses its own random pairing token (read from `files/pairing_token.txt` under
+`run-as`) and does not join the OCN fabric, so endpoints/tokens are explicit.
+
+## 8. Reproduce
 
 Start one server per instance, then run a client with the target's endpoint, node id and
 fingerprint from `OCN_COMPUTE_SERVER_READY`. For the three-node shard:

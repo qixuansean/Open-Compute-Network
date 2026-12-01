@@ -41,12 +41,17 @@ public class MainActivity extends Activity {
 
         try {
             initDiscovery();
+            startComputeService();
 
-            OcnNode node = new OcnNode();
-            String jniResult = node.stringFromJNI();
+            String jniResult;
+            try {
+                jniResult = new OcnNode().stringFromJNI();
+            } catch (Throwable jniError) {
+                jniResult = "unavailable (" + jniError.getClass().getSimpleName() + ")";
+            }
 
             String storagePath = getFilesDir().getAbsolutePath();
-            String computeStatus = startComputeNode();
+            String computeStatus = "foreground service started (port " + COMPUTE_PORT + ")";
 
             String displayText = "=== OCN Android Node Native Engine ===\n\n"
                     + "JNI Result: " + jniResult + "\n"
@@ -64,6 +69,16 @@ public class MainActivity extends Activity {
         }
 
         setContentView(textView);
+    }
+
+    private void startComputeService() {
+        android.content.Intent intent =
+                new android.content.Intent(this, OcnForegroundService.class);
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(intent);
+        } else {
+            startService(intent);
+        }
     }
 
     private String startComputeNode() throws Exception {
@@ -102,11 +117,6 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        try {
-            OcnComputeNode.stopServer();
-        } catch (Throwable e) {
-            Log.w(TAG, "stopServer failed: " + e.getMessage());
-        }
         listening = false;
         if (multicastSocket != null) {
             try {

@@ -504,6 +504,43 @@ without injecting a slow executor.
 
 ## 8. Change log
 
+### 2026-12-01 — part failover, audit sampling and bench matrix
+
+- `shard`: a failed part now retries the next candidate (`OCN_SHARD_RETRY`) instead of
+  aborting; checkpoint stays authoritative. Verified with a dead first peer: part 0
+  retried and the batch completed `verified_parts=2 merged_verified=true`.
+- `audit`: added `--samples` and `--quorum`; reports per-node distinct results, total
+  samples, majority votes and quorum. Verified 2 nodes × 3 samples → 6/6 equal, quorum 1.00.
+- `bench`: now accepts repeated `--payload-file`/`--peer` and prints one
+  `OCN_BENCH_ROW` per payload × node plus `OCN_BENCH_MATRIX`; measured 2 payloads × 2 nodes.
+- Documented the hardware-blocked items separately (second Windows PC, native Linux).
+
+### 2026-12-01 — Android APK installed and validated
+
+- Installed `app-debug.apk` on the POCO device (`Success`), after rebuilding `libocn_core.so`
+  with the `android-jni` feature and moving the service start ahead of the JNI demo call.
+- Node status: `{"ok":true,"node_id":"android-node-01","port":9100}` with a generated
+  fingerprint; foreground service survives HOME/background.
+- Windows→APK pass (15.3 ms connect), WSL→APK pass (34.0 ms), 10/10 repeated submissions.
+- `am force-stop` → rejected, relaunch → pass (14.4 ms).
+- 3-node audit (Windows + WSL + APK) 3/3 equal; 3-node shard `verified_parts=3`.
+- Filled the missing Linux→Windows timing (36.2 ms connect) in the compatibility matrix.
+
+### 2026-12-01 — stability loops, persistent seeds and audit
+
+- Windows↔Windows: 20/20 submissions across two independent processes.
+- Linux↔Linux (two WSL processes): 20/20.
+- Windows↔Linux: 10/10 each direction.
+- `fabric_seeds.json` persists explicit and learned peers; `--fabric-port` allows WSL to
+  use 53531 while Windows keeps 53530 under mirrored networking. Restarted WSL/Windows
+  nodes rediscovered each other without seed flags (registry evidence).
+- `TaskCheckpoint` moved into `ocn-compute`; `shard --checkpoint` regression:
+  `verified_parts=2` then `skipped_parts=2 merged_verified=true`.
+- New `audit` command: same payload on N nodes, reports agreement/majority. Verified 3/3
+  equal across Windows and Linux nodes for `npc_ai`.
+- Android: refreshed JNI libraries and a foreground service; APK builds, but MIUI
+  `INSTALL_FAILED_USER_RESTRICTED` still blocks installation.
+
 ### 2026-12-01 — three-platform compatibility matrix
 
 - Windows, WSL Ubuntu and Android instances ran as independent nodes; WSL2 was switched to
@@ -802,30 +839,36 @@ Ordered by dependency. Items that were partially completed are marked with what 
 Test policy: Wi-Fi interop and Windows-to-Windows runs are excluded from the current matrix
 at the user's request.
 
-1. **Automatic seed exchange** — `--fabric-peer` unicast targets are verified, and discovery
-   now sends a probe that lets a peer learn the prober's address and answer with unicast.
-   This is best-effort: both ends must join the same multicast interface, so manual seeds
-   remain the reliable path for mixed transports.
+1. **Automatic seed exchange** — implemented: explicit and learned peers are persisted to
+   `fabric_seeds.json`, discovery probes let peers learn each other, and `--fabric-port`
+   lets WSL use a private port under mirrored networking. Verified: WSL and Windows
+   rediscovered each other after restart with no seed flags.
 2. **Remote queue API hardening** — `coordinator --api-bind/--api-token` now exposes
    `GET /health`, `GET /tasks`, `GET /tasks/<id>` and `POST /tasks`; it is plain HTTP with an
    optional bearer token (no TLS), intended for loopback or a trusted LAN.
-3. **Generic checkpoints** — `shard --checkpoint` resumes completed `npc_ai` parts; there
-   is no per-workload checkpoint trait, and `batch_hash`/future workloads cannot resume
-   mid-execution.
-4. **Migration** — lease fencing generations exist (stale completions are rejected), but
-   there is no flow that moves a task from node A to node B using a checkpoint.
-5. **Non-deterministic verification** — `npc_ai` and `batch_hash` are deterministic;
-   sampling/consensus for AI or physics outputs is not implemented.
+3. **Generic checkpoints** — `TaskCheckpoint` lives in `ocn-compute` (parts keyed by index);
+   `shard` persists each verified part and resumes from the file, and retries the next node
+   on failure. There is no per-workload incremental state, so a single long task still
+   cannot checkpoint mid-execution.
+4. **Migration** — part-level failover works (a failed part is retried on another node and
+   the checkpoint survives), and fencing generations reject stale results. Migrating a
+   *running* task with its live state is still not implemented.
+5. **Non-deterministic verification** — `audit --samples N --quorum F` repeats the payload
+   per node, reports per-node distinct results, majority votes and quorum. Verified 2 nodes
+   × 3 samples: 6/6 equal. Weighted/Byzantine consensus is still open.
 6. **OCN Mind integration** — `ocn-mind` is not wired into node selection; its Granite TTM
    provider is still a simulated predictor, not a real forward pass.
 7. **GPU runtime** — no GPU probe or backend; `gpu_present` is always `null`.
 8. **P2P / relay** — LAN multicast only; no NAT traversal or relay.
-9. **Two-Windows real-device acceptance** — blocked on a second Windows PC.
-10. **Android APK deployment** — arm64 binary is verified, but the APK cannot be installed
-    on the test device until "Install via USB" is allowed; background service is unverified.
-11. **Benchmark matrix** — `bench` reports local vs remote medians (first result: local
-    0.013 ms vs remote 0.967 ms for a 168-byte `npc_ai` payload, i.e. no speedup); larger
-    payloads, multiple nodes and split/merge overhead are not measured yet.
+9. **Two-Windows real-device acceptance** — two independent Windows processes on one host
+   pass 20/20 submissions and discover each other via fabric; a second physical PC is still
+   missing.
+10. **Android APK** — installed and validated: foreground service survives backgrounding,
+    force-stop/relaunch recovery works, Windows/WSL submissions pass, 3-node audit and shard
+    include the APK node. The APK serves only; Android-as-client still uses the CLI binary.
+11. **Benchmark matrix** — `bench` now emits one row per payload × node
+    (`OCN_BENCH_ROW`/`OCN_BENCH_MATRIX`); measured 2 payloads × 2 nodes on loopback.
+    Split/merge overhead and multi-hop topologies are not measured yet.
 12. **Formal packaging** — only the portable zip exists; no MSI/installer, code signing or
     automatic updates.
 13. **Game Compute SDK** — distributed game workloads (NPC AI offload first), adapter
@@ -837,3 +880,16 @@ at the user's request.
 15. **Linux ↔ Android validation** — verified through WSL (mirrored networking).
 16. **Linux ↔ Windows validation** — verified through WSL (`127.0.0.1` path).
 17. **Linux ↔ Linux validation** — verified with two independent WSL processes.
+
+## 10. Waiting on hardware or a second machine (2026-12-01)
+
+These are implemented and tested on this host; only a second physical machine (or a native
+Linux install) can move them to done.
+
+| Item | Current evidence | What is missing |
+|---|---|---|
+| Second physical Windows | two independent Windows processes, 20/20 submissions, fabric online both ways | a second PC running `ocn-compute server`/`client` |
+| Native Linux packaging | WSL Ubuntu build + full Linux↔Linux/Windows/Android matrix | a native Linux host/VM and a `.deb`/service unit |
+
+Android APK, WSL-as-Linux and the same-host Windows pair are tested and are not blocked on
+hardware.
