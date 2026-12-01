@@ -68,6 +68,8 @@ enum Command {
     Coordinator(CoordinatorArgs),
     /// Split an npc_ai batch across discovered nodes and merge the verified results.
     Shard(ShardArgs),
+    /// Compare local execution against one remote node.
+    Bench(BenchArgs),
 }
 
 #[derive(Args, Debug)]
@@ -295,6 +297,37 @@ impl CoordinatorArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+struct BenchArgs {
+    /// npc_ai payload JSON to use for both runs.
+    #[arg(long)]
+    payload_file: PathBuf,
+
+    #[arg(long, default_value_t = 5)]
+    iterations: usize,
+
+    #[arg(long, default_value = "bench-client")]
+    node_id: String,
+
+    #[arg(long)]
+    identity_dir: Option<PathBuf>,
+
+    #[arg(long, default_value = "OCN-Bench")]
+    name: String,
+
+    #[arg(long, default_value = DEFAULT_ENV_TOKEN)]
+    token_env: String,
+
+    #[arg(long)]
+    token: Option<String>,
+
+    #[arg(long, default_value_t = 10)]
+    discover_timeout_secs: u64,
+
+    #[arg(long, default_value_t = 20)]
+    connect_timeout_secs: u64,
+}
+
+#[derive(Args, Debug, Clone)]
 struct ShardArgs {
     /// npc_ai payload JSON to split.
     #[arg(long)]
@@ -368,6 +401,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Drain(args) => run_drain(args).await,
         Command::Coordinator(args) => run_coordinator(args).await,
         Command::Shard(args) => run_shard(args).await,
+        Command::Bench(args) => run_bench(args).await,
     }
 }
 
@@ -394,15 +428,16 @@ async fn run_fabric(
     );
 
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
+    let mut learned: std::collections::HashSet<SocketAddr> = std::collections::HashSet::new();
     loop {
         enum Event {
             Tick,
-            Heartbeat(Option<FabricHeartbeat>),
+            Heartbeat(Option<(FabricHeartbeat, SocketAddr)>),
         }
 
         let event = tokio::select! {
             _ = ticker.tick() => Event::Tick,
-            received = recv_heartbeat(&socket) => Event::Heartbeat(received.ok()),
+            received = recv_heartbeat_from(&socket) => Event::Heartbeat(received.ok()),
         };
 
         match event {
@@ -423,6 +458,9 @@ async fn run_fabric(
                 for peer in &peers {
                     let _ = send_heartbeat_to(&socket, &heartbeat, *peer).await;
                 }
+                for peer in &learned {
+                    let _ = send_heartbeat_to(&socket, &heartbeat, *peer).await;
+                }
                 let offline =
                     registry.mark_offline(heartbeat.sent_unix_ms, Duration::from_secs(15));
                 if !offline.is_empty() {
@@ -432,7 +470,10 @@ async fn run_fabric(
                     let _ = registry.save(&registry_path);
                 }
             }
-            Event::Heartbeat(Some(heartbeat)) => {
+            Event::Heartbeat(Some((heartbeat, from))) => {
+                if learned.len() < 32 {
+                    learned.insert(from);
+                }
                 if heartbeat.node_id != node_id {
                     let record = NodeRecord {
                         node_id: heartbeat.node_id.clone(),
@@ -638,6 +679,8 @@ fn rank_candidates_with_history(
 async fn resolve_candidates(
     args: &ClientArgs,
     identity_dir: &std::path::Path,
+    node_id: &str,
+    fingerprint: &str,
 ) -> anyhow::Result<Vec<PeerCandidate>> {
     match (
         &args.server,
@@ -654,8 +697,10 @@ async fn resolve_candidates(
         }]),
         (None, None, None) => {
             let timeout = Duration::from_secs(args.discover_timeout_secs.max(1));
-            let candidates =
-                rank_candidates_with_history(discover_paired_peers(timeout).await?, identity_dir);
+            let candidates = rank_candidates_with_history(
+                discover_paired_peers(timeout, node_id, fingerprint).await?,
+                identity_dir,
+            );
             if candidates.is_empty() {
                 anyhow::bail!("no paired compute node advertised within the discovery timeout");
             }
@@ -681,11 +726,30 @@ async fn resolve_candidates(
 /// The fingerprint is taken from the pairing store, never from the unauthenticated
 /// heartbeat, so discovery cannot silently pin an attacker's certificate. Once one
 /// candidate is seen, discovery waits one more second for peers before ranking them.
-async fn discover_paired_peers(timeout: Duration) -> anyhow::Result<Vec<PeerCandidate>> {
+async fn discover_paired_peers(
+    timeout: Duration,
+    node_id: &str,
+    fingerprint: &str,
+) -> anyhow::Result<Vec<PeerCandidate>> {
     let socket = open_fabric_socket(FABRIC_PORT)
         .await
         .context("open fabric socket for discovery")?;
+
+    // Announce ourselves once: a peer whose multicast does not reach us learns our source
+    // address from this probe and can answer with unicast heartbeats.
+    let probe = FabricHeartbeat {
+        node_id: node_id.to_string(),
+        fingerprint: fingerprint.to_string(),
+        capabilities: Vec::new(),
+        resources: ResourceSnapshot::default(),
+        listen_port: 0,
+        listen_addr: String::new(),
+        sent_unix_ms: now_ms(),
+    };
+    let _ = send_heartbeat(&socket, &probe).await;
+
     let deadline = Instant::now() + timeout;
+    let mut last_probe = Instant::now();
     let mut candidates: std::collections::BTreeMap<String, PeerCandidate> =
         std::collections::BTreeMap::new();
     let mut settle_deadline: Option<Instant> = None;
@@ -695,6 +759,10 @@ async fn discover_paired_peers(timeout: Duration) -> anyhow::Result<Vec<PeerCand
         let effective_deadline = settle_deadline.unwrap_or(deadline);
         if now >= effective_deadline {
             break;
+        }
+        if now.duration_since(last_probe) >= Duration::from_secs(2) {
+            let _ = send_heartbeat(&socket, &probe).await;
+            last_probe = now;
         }
         let remaining = effective_deadline.saturating_duration_since(now);
         let received = tokio::time::timeout(
@@ -776,7 +844,7 @@ async fn run_client(args: ClientArgs) -> anyhow::Result<()> {
     let pairing_file = identity_dir.join("peers.json");
     init_pairing_store(&pairing_file).context("load pairing store")?;
 
-    let candidates = resolve_candidates(&args, &identity_dir).await?;
+    let candidates = resolve_candidates(&args, &identity_dir, &args.node_id, &identity.fingerprint).await?;
     for candidate in &candidates {
         validate_fingerprint(&candidate.fingerprint)?;
     }
@@ -1522,7 +1590,12 @@ async fn run_drain(args: DrainArgs) -> anyhow::Result<()> {
     init_pairing_store(&pairing_file).context("load pairing store")?;
 
     let candidates = std::sync::Arc::new(rank_candidates_with_history(
-        discover_paired_peers(Duration::from_secs(args.discover_timeout_secs.max(1))).await?,
+        discover_paired_peers(
+            Duration::from_secs(args.discover_timeout_secs.max(1)),
+            &args.node_id,
+            &identity.fingerprint,
+        )
+        .await?,
         &identity_dir,
     ));
     if candidates.is_empty() {
@@ -1584,18 +1657,20 @@ async fn drain_worker(
     let mut failed_attempts = 0u32;
 
     loop {
-        let task = {
+        let (task, generation) = {
             let mut guard = queue.lock().await;
             let now = now_ms();
             let Some(task) = guard.next_ready(now).cloned() else {
                 break;
             };
-            guard.lease(
+            let Some(generation) = guard.lease(
                 &task.task_id,
                 now.saturating_add(args.lease_secs.saturating_mul(1000)),
-            );
+            ) else {
+                break;
+            };
             guard.save(&args.queue).context("save task queue")?;
-            task
+            (task, generation)
         };
 
         println!(
@@ -1666,21 +1741,34 @@ async fn drain_worker(
 
         let mut guard = queue.lock().await;
         if succeeded {
-            guard.complete(&task.task_id);
-            completed += 1;
+            if guard.complete_with_generation(&task.task_id, generation) {
+                completed += 1;
+            } else {
+                eprintln!(
+                    "OCN_QUEUE_FENCED task_id={} generation={} (stale lease ignored)",
+                    task.task_id, generation
+                );
+            }
         } else {
-            let state = guard.fail(&task.task_id, now_ms());
-            failed_attempts += 1;
-            println!(
-                "OCN_QUEUE_RETRY worker={} task_id={} state={:?} attempts={}",
-                worker,
-                task.task_id,
-                state,
-                guard
-                    .get(&task.task_id)
-                    .map(|entry| entry.attempts)
-                    .unwrap_or(0)
-            );
+            match guard.fail_with_generation(&task.task_id, generation, now_ms()) {
+                Some(state) => {
+                    failed_attempts += 1;
+                    println!(
+                        "OCN_QUEUE_RETRY worker={} task_id={} state={:?} attempts={}",
+                        worker,
+                        task.task_id,
+                        state,
+                        guard
+                            .get(&task.task_id)
+                            .map(|entry| entry.attempts)
+                            .unwrap_or(0)
+                    );
+                }
+                None => eprintln!(
+                    "OCN_QUEUE_FENCED task_id={} generation={} (stale failure ignored)",
+                    task.task_id, generation
+                ),
+            }
         }
         guard.save(&args.queue).context("save task queue")?;
     }
@@ -1715,6 +1803,8 @@ async fn run_coordinator(args: CoordinatorArgs) -> anyhow::Result<()> {
             _ = ticker.tick() => {
                 let candidates = discover_paired_peers(
                     Duration::from_secs(args.discover_timeout_secs.max(1)),
+                    &args.node_id,
+                    &identity.fingerprint,
                 )
                 .await?;
                 if candidates.is_empty() {
@@ -1798,7 +1888,12 @@ async fn run_shard(args: ShardArgs) -> anyhow::Result<()> {
     init_pairing_store(&pairing_file).context("load pairing store")?;
 
     let candidates = rank_candidates_with_history(
-        discover_paired_peers(Duration::from_secs(args.discover_timeout_secs.max(1))).await?,
+        discover_paired_peers(
+            Duration::from_secs(args.discover_timeout_secs.max(1)),
+            &args.node_id,
+            &identity.fingerprint,
+        )
+        .await?,
         &identity_dir,
     );
     if candidates.is_empty() {
@@ -1895,6 +1990,109 @@ async fn run_shard(args: ShardArgs) -> anyhow::Result<()> {
     );
     println!("OCN_SHARD_RESULT {}", String::from_utf8_lossy(&merged));
     Ok(())
+}
+
+async fn run_bench(args: BenchArgs) -> anyhow::Result<()> {
+    let payload = std::fs::read(&args.payload_file)
+        .with_context(|| format!("read payload file {}", args.payload_file.display()))?;
+    npc_ai::execute(&payload).map_err(anyhow::Error::msg)?;
+    let iterations = args.iterations.max(1);
+
+    let mut local = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let start = Instant::now();
+        npc_ai::execute(&payload).map_err(anyhow::Error::msg)?;
+        local.push(elapsed_ms(start));
+    }
+
+    let token = resolve_token(&args.token_env, args.token.as_deref())?;
+    let identity_dir = args
+        .identity_dir
+        .clone()
+        .unwrap_or_else(default_identity_dir);
+    let identity = NodeIdentity::load_or_generate(&args.node_id, &identity_dir)
+        .context("load or generate bench identity")?;
+    let pairing_file = identity_dir.join("peers.json");
+    init_pairing_store(&pairing_file).context("load pairing store")?;
+
+    let candidates = rank_candidates_with_history(
+        discover_paired_peers(
+            Duration::from_secs(args.discover_timeout_secs.max(1)),
+            &args.node_id,
+            &identity.fingerprint,
+        )
+        .await?,
+        &identity_dir,
+    );
+    let Some(candidate) = candidates.first() else {
+        anyhow::bail!("no paired compute node advertised within the discovery timeout");
+    };
+
+    let transport = QuicTransport::new(
+        identity.clone(),
+        Some(candidate.fingerprint.clone()),
+        token,
+        args.name.clone(),
+        platform_id(),
+        0,
+        vec![],
+    );
+    let handle = tokio::time::timeout(
+        Duration::from_secs(args.connect_timeout_secs.max(1)),
+        transport.connect(&candidate.addr.to_string()),
+    )
+    .await
+    .context("timed out connecting to bench node")?
+    .context("connect to bench node")?;
+    let connection = handle
+        .as_quic()
+        .ok_or_else(|| anyhow::anyhow!("transport did not return a QUIC connection"))?;
+
+    let run_id = now_ms();
+    let mut remote = Vec::with_capacity(iterations);
+    for index in 0..iterations {
+        let request = TaskRequestFrame::new_with_kind(
+            format!("bench-{run_id}-{index}"),
+            payload.clone(),
+            30_000,
+            16,
+        );
+        let start = Instant::now();
+        let result = TaskClient::new(connection)
+            .execute(&request)
+            .await
+            .context("bench task")?;
+        if !result.success {
+            anyhow::bail!("bench task rejected: {:?}", result.error_msg);
+        }
+        npc_ai::verify(&payload, &result.result).map_err(anyhow::Error::msg)?;
+        remote.push(elapsed_ms(start));
+    }
+
+    let local_median = median(&mut local);
+    let remote_median = median(&mut remote);
+    println!(
+        "OCN_BENCH payload_bytes={} iterations={} node_id={} local_ms={:.3} remote_ms={:.3} speedup={:.2} local_min={:.3} local_max={:.3} remote_min={:.3} remote_max={:.3}",
+        payload.len(),
+        iterations,
+        candidate.node_id,
+        local_median,
+        remote_median,
+        if remote_median > 0.0 { local_median / remote_median } else { 0.0 },
+        local.iter().cloned().fold(f64::INFINITY, f64::min),
+        local.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+        remote.iter().cloned().fold(f64::INFINITY, f64::min),
+        remote.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+    );
+    Ok(())
+}
+
+fn median(samples: &mut [f64]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    samples[samples.len() / 2]
 }
 
 fn owned_connection(connection: &QuicConnection) -> QuicConnection {

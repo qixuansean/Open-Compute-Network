@@ -222,6 +222,10 @@ targets explicitly; the server sends every heartbeat to them as well:
 .\target\release\ocn-compute.exe server --fabric-peer 10.130.231.66:53530 ...
 ```
 
+Discovery probes also let a peer learn the prober's source address and answer with unicast
+heartbeats. This is best-effort: it depends on both ends joining the same multicast
+interface, so keep `--fabric-peer` for mixed transports.
+
 ## Task queue
 
 `ocn-compute enqueue` appends a task to a persistent JSON queue; `ocn-compute drain` leases
@@ -277,6 +281,17 @@ merges the distances in order, and verifies the merged result against a full loc
 
 `--checkpoint .\shard-cp.json` saves every completed part; a later run with the same file
 skips those parts and reports `skipped_parts`.
+
+## Benchmark (local vs remote)
+
+```powershell
+.\target\release\ocn-compute.exe bench --payload-file .\npc.json --iterations 5 --identity-dir "$env:TEMP\ocn_identities"
+# OCN_BENCH payload_bytes=168 iterations=5 node_id=srv-a local_ms=0.013 remote_ms=0.967 speedup=0.01 ...
+```
+
+The command reports medians and min/max for local execution and one remote node. Small
+payloads are dominated by network and handshake cost; do not claim a speedup without a
+payload and topology where the measurement shows one.
 
 ## Scenarios and recorded metrics
 

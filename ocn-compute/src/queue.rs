@@ -1,4 +1,4 @@
-﻿//! Persistent priority queue for offloadable tasks.
+//! Persistent priority queue for offloadable tasks.
 //!
 //! The queue only stores intent and state. It does not execute anything: a scheduler
 //! leases the next ready task, runs it elsewhere, and reports completion or failure.
@@ -38,6 +38,9 @@ pub struct QueuedTask {
     /// Task ids that must be `Completed` before this task can run.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Incremented on every lease; results from an older generation are rejected.
+    #[serde(default)]
+    pub lease_generation: u32,
     pub state: QueueState,
 }
 
@@ -63,6 +66,7 @@ impl QueuedTask {
             leased_until_unix_ms: None,
             available_at_unix_ms: 0,
             depends_on: Vec::new(),
+            lease_generation: 0,
             state: QueueState::Pending,
         }
     }
@@ -154,15 +158,51 @@ impl TaskQueue {
     }
 
     /// Lease a ready task to one worker until `leased_until_unix_ms`.
-    pub fn lease(&mut self, task_id: &str, leased_until_unix_ms: u64) -> bool {
+    /// Returns the new lease generation, or `None` if the task cannot be leased.
+    pub fn lease(&mut self, task_id: &str, leased_until_unix_ms: u64) -> Option<u32> {
         match self.tasks.iter_mut().find(|task| task.task_id == task_id) {
             Some(task) if task.state == QueueState::Pending || task.state == QueueState::Leased => {
+                task.lease_generation = task.lease_generation.saturating_add(1);
                 task.state = QueueState::Leased;
                 task.leased_until_unix_ms = Some(leased_until_unix_ms);
+                Some(task.lease_generation)
+            }
+            _ => None,
+        }
+    }
+
+    /// Mark a task completed only when the caller still owns the current lease.
+    pub fn complete_with_generation(&mut self, task_id: &str, generation: u32) -> bool {
+        match self.tasks.iter_mut().find(|task| task.task_id == task_id) {
+            Some(task) if task.lease_generation == generation => {
+                task.state = QueueState::Completed;
+                task.leased_until_unix_ms = None;
                 true
             }
             _ => false,
         }
+    }
+
+    /// Record a failed attempt only when the caller still owns the current lease.
+    pub fn fail_with_generation(
+        &mut self,
+        task_id: &str,
+        generation: u32,
+        now_unix_ms: u64,
+    ) -> Option<QueueState> {
+        let task = self.tasks.iter_mut().find(|task| task.task_id == task_id)?;
+        if task.lease_generation != generation {
+            return None;
+        }
+        task.attempts = task.attempts.saturating_add(1);
+        task.leased_until_unix_ms = None;
+        if task.attempts >= task.max_attempts {
+            task.state = QueueState::Failed;
+        } else {
+            task.state = QueueState::Pending;
+            task.available_at_unix_ms = now_unix_ms.saturating_add(backoff_ms(task.attempts));
+        }
+        Some(task.state)
     }
 
     /// Mark a task completed.
@@ -241,7 +281,7 @@ mod tests {
     fn lease_hides_task_until_it_expires() {
         let mut queue = TaskQueue::new();
         queue.enqueue(task("a", 5, 100));
-        assert!(queue.lease("a", 1_000));
+        assert!(queue.lease("a", 1_000).is_some());
         assert!(queue.next_ready(900).is_none());
         assert_eq!(
             queue.next_ready(1_000).expect("lease expired").task_id,
@@ -297,6 +337,20 @@ mod tests {
     }
 
     #[test]
+    fn stale_lease_cannot_complete() {
+        let mut queue = TaskQueue::new();
+        queue.enqueue(task("a", 5, 100));
+
+        let first = queue.lease("a", 1_000).expect("first lease");
+        assert!(queue.next_ready(1_000).is_some(), "expired lease is ready");
+        let second = queue.lease("a", 2_000).expect("second lease");
+        assert!(second > first);
+
+        assert!(!queue.complete_with_generation("a", first));
+        assert!(queue.complete_with_generation("a", second));
+    }
+
+    #[test]
     fn queue_roundtrips_through_json() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -312,7 +366,8 @@ mod tests {
 
         let mut queue = TaskQueue::load(&path).expect("load missing");
         queue.enqueue(task("a", 3, 100));
-        queue.lease("a", 500);
+        let lease = queue.lease("a", 500).expect("lease");
+        assert_eq!(lease, 1);
         // Windows antivirus can briefly lock a freshly created file; retry before failing.
         for attempt in 0..10 {
             match queue.save(&path) {

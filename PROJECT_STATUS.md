@@ -1,4 +1,4 @@
-﻿# OCN Project Status
+# OCN Project Status
 
 Single source of truth for milestone status, evidence, and open items.
 Update this file instead of creating additional reports.
@@ -10,19 +10,21 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 
 | Milestone | Status | Notes |
 |---|---|---|
-| B-2 â€” identity authentication (AuthChallenge v2, pairing store, TLS exporter binding) | **CLOSED** | Implemented; authentication code was not modified in MS-Real-Device |
-| B-3 â€” machine-readable auth error codes / node exit code | **CLOSED** | `AuthResult` = success + error code + message; CLI exits non-zero on auth failure |
+| B-2 — identity authentication (AuthChallenge v2, pairing store, TLS exporter binding) | **CLOSED** | Implemented; authentication code was not modified in MS-Real-Device |
+| B-3 — machine-readable auth error codes / node exit code | **CLOSED** | `AuthResult` = success + error code + message; CLI exits non-zero on auth failure |
 | MS-Compute-Loopback | **COMPLETE** | 7/7 real-QUIC loopback tests pass |
-| Same-connection concurrency | **IMPLEMENTED** | Bounded spawn-per-stream + single-flight dedup; 7/7 new regression tests pass, see Â§7 |
-| MS-Resource-Isolation | **IMPLEMENTED** | Three admission layers (connection/node/global), shared per-node buckets, RAII permits; see Â§7.10 |
-| MS-Real-Device | **IN PROGRESS** | Windows â†” Android both directions verified (including simultaneous and restart reconnect); two-Windows acceptance pending |
-| MS-Android-Node | **PARTIAL** | arm64 node executes real tasks over QUIC; APK install blocked on the test device; Androidâ†’Windows direction unverified |
+| Same-connection concurrency | **IMPLEMENTED** | Bounded spawn-per-stream + single-flight dedup; 7/7 new regression tests pass, see §7 |
+| MS-Resource-Isolation | **IMPLEMENTED** | Three admission layers (connection/node/global), shared per-node buckets, RAII permits; see §7.10 |
+| MS-Real-Device | **IN PROGRESS** | Windows ↔ Android both directions verified (including simultaneous and restart reconnect); two-Windows acceptance pending |
+| MS-Android-Node | **PARTIAL** | arm64 node executes real tasks over QUIC; APK install blocked on the test device; Android→Windows direction unverified |
 | MS-Node-Management | **IN PROGRESS** | Pairing persistence (`peers.json`) implemented; registry, heartbeat, resource monitor and reputation pending |
 | MS-Offloadable-Workload | **IMPLEMENTED (batch_hash, npc_ai)** | Wire v2 `task_kind`; server dispatch by workload; `npc_ai` deterministic BFS workload verified over QUIC and through the queue |
 | MS-Compute-Fabric | **IMPLEMENTED (registry/heartbeat/discovery/ranking/EWMA)** | Heartbeat, registry, offline detection, discovery, load-aware ranking, EWMA and unicast seed peers verified; preemption pending |
-| MS-Task-Queue | **IMPLEMENTED (local coordinator)** | Priority, leases, backoff, DAG, concurrent workers and a long-running `coordinator`; remote submit/status API pending |
+| MS-Task-Queue | **IMPLEMENTED (local coordinator)** | Priority, leases with fencing generations, backoff, DAG, concurrent workers and a long-running `coordinator`; remote submit API pending |
 | MS-Resource-Admission | **IMPLEMENTED** | `ResourceManager` wired into `TaskServer`; over-limit tasks rejected with `RESOURCE_EXHAUSTED (11)` |
 | MS-Distributed-Shards | **IMPLEMENTED (`npc_ai`)** | Split, per-part verification, merge and checkpoint resume verified |
+| MS-Benchmarks | **IMPLEMENTED (basic)** | `bench` reports local vs remote medians; only tiny `npc_ai` payloads measured |
+| MS-Linux-Node | **NOT STARTED** | Linux build and Linux↔Android/Windows/Linux matrix pending |
 
 ## 2. MS-Real-Device deliverables
 
@@ -94,7 +96,7 @@ Notes:
 - The first task after a fresh connection/server can take roughly 400 ms on this Windows
   host (cold start). A single warm-up task is therefore run and recorded as `warmup_ms`,
   but excluded from scenario statistics. Without the warm-up, the same `small` scenario
-  measured 0.6â€“3 ms on already-warm processes.
+  measured 0.6–3 ms on already-warm processes.
 
 ### LAN-interface startup check (still single host)
 
@@ -135,7 +137,7 @@ a bypass. Evidence: `artifacts/ms-real-device/security-*.log`.
 
 ## 5. Dual-device status
 
-**BLOCKED â€” second Windows PC not available.**
+**BLOCKED — second Windows PC not available.**
 
 To finish MS-Real-Device, run the server on Windows B and the client on Windows A, then
 capture the checklist below. Do not reuse the single-device report as dual-device evidence.
@@ -155,7 +157,7 @@ Required evidence:
 
 Runbook: see the real-device section of [README.md](README.md).
 
-### 5.1 Windows â†’ Android cross-device validation (2026-11-30)
+### 5.1 Windows → Android cross-device validation (2026-11-30)
 
 - Device: vivo 2404APC5FG, Android 16, arm64-v8a.
 - Server: `android-node-01`, identity in `/data/local/tmp/ocn_identities`, fingerprint
@@ -169,13 +171,13 @@ Runbook: see the real-device section of [README.md](README.md).
 - Result: 16/16 tasks passed, connect 24.6 ms, 3,408,040 B in 1000.5 ms, 3.25 MiB/s;
   duplicate replay, `INVALID_TASK` (5), and timeout plus recovery behaved as expected.
 - Evidence: `artifacts/ms-real-device/android-dual-device-report.json`.
-- Bidirectional run (2026-12-01, wire v2, USB tether `10.130.231.66` â†” `10.130.231.139`):
-  - Windows â†’ Android: connect 12.9 ms, small task 3.1 ms.
-  - Android â†’ Windows: connect 23.1 ms, small task 4.3 ms.
+- Bidirectional run (2026-12-01, wire v2, USB tether `10.130.231.66` ↔ `10.130.231.139`):
+  - Windows → Android: connect 12.9 ms, small task 3.1 ms.
+  - Android → Windows: connect 23.1 ms, small task 4.3 ms.
   - Simultaneous submissions in both directions succeeded.
   - Both servers restarted with the same identity and both clients reconnected (explicit
     endpoints).
-  - Limitation: discovery over USB tether is one-way â€” the Android node sees Windows
+  - Limitation: discovery over USB tether is one-way — the Android node sees Windows
     advertisements, but Windows did not receive the Android multicast, so the restart
     check used explicit endpoints. On Wi-Fi this is also gated by client isolation.
 - Scope: this is Windows + Android, not the two-Windows MS-Real-Device acceptance.
@@ -234,7 +236,7 @@ Confirmed by code trace and by a live probe against the unmodified server:
   14,797 ms. Any authenticated peer could do this to its own connection, and it was a
   correctness issue, not only a performance one.
 
-Fixed in Â§7.5; measured after the fix in Â§7.9.
+Fixed in §7.5; measured after the fix in §7.9.
 
 ### 7.2 Pre-fix call path
 
@@ -245,7 +247,7 @@ Fixed in Â§7.5; measured after the fix in Â§7.9.
 | Server accepts one stream | `ocn-core/src/quic.rs:169-175` | `accept_task` = `timeout(idle_timeout, accept_bi())`, `idle_timeout` = 1 s |
 | **Server handled it inline** | **`server.rs` accept loop (pre-fix)** | **`Ok(Some(stream)) => self.handle_stream(&mut stream).await`** |
 | Decode request | `server.rs:69-87` | bounded by `request_timeout` = 15 s |
-| Validate + execute | `server.rs:89-139` | `check_or_register` â†’ `execute_new` |
+| Validate + execute | `server.rs:89-139` | `check_or_register` → `execute_new` |
 | Execute | `server.rs:141-183` | `spawn_blocking(ComputeExecutor::execute)`, then `timeout` |
 | Write result | `server.rs:99` | `stream.send_result`, then `finish()` |
 
@@ -257,7 +259,7 @@ already-accepted-by-QUIC stream waits in quinn's queue, unread.
 Probe run on `DESKTOP` (12 logical cores) against the unmodified `TaskServer`, over real
 QUIC with the real B-2 handshake. Log: `artifacts/ms-real-device/concurrency-probe.log`.
 
-Probe 1 â€” head-of-line blocking:
+Probe 1 — head-of-line blocking:
 
 | Step | Result |
 |---|---|
@@ -267,7 +269,7 @@ Probe 1 â€” head-of-line blocking:
 
 14.8 s matches `request_timeout` = 15 s. The valid task was not slow; it was never read.
 
-Probe 3 â€” 8 Ã— 4 MiB submitted concurrently on one connection:
+Probe 3 — 8 Ã— 4 MiB submitted concurrently on one connection:
 
 | Order | Latency (ms) |
 |---|---|
@@ -281,7 +283,7 @@ Probe 3 â€” 8 Ã— 4 MiB submitted concurrently on one connection:
 | 8 | 638.8 |
 
 Wall 666.4 ms, all successful, `execution_count` = 10 (8 + 2 earlier probes). Each task adds
-a near-constant ~65â€“73 ms step. That is the signature of strictly additive per-task work,
+a near-constant ~65–73 ms step. That is the signature of strictly additive per-task work,
 not of CPU contention: 8 SHA-256 tasks over 4 MiB on 12 cores should finish together. The
 observed max/min latency ratio is 4.0; true parallel execution would be close to 1.
 
@@ -292,7 +294,7 @@ Cross-check with the accepted single-device evidence
 
 ### 7.4 Secondary bottlenecks
 
-1. **Deduplication mutex clones payload bytes while held** â€”
+1. **Deduplication mutex clones payload bytes while held** —
    `deduplication.rs:33-53`. On a cache hit, `result.clone()` (line 47) copies the whole
    `ExecutionResult`, including the result payload (up to `TASK_MAX_PAYLOAD_SIZE` = 10 MiB,
    `task_wire.rs:42`), inside the global `Mutex`. Every other task's `check_or_register`
@@ -301,21 +303,21 @@ Cross-check with the accepted single-device evidence
    (capacity 1024, `server.rs:35`). Not the main serialization point, but it is the most
    likely next contention point now that requests run in parallel.
    *Classification: code-verified; magnitude not measured.*
-2. **`request_timeout` was per stream but blocked the connection** â€” the 15 s read budget
-   for one stream stalled every sibling. Fixed in Â§7.5.
-3. **No admission bound** â€” pre-fix, `TaskServer` had no semaphore and the accept loop was
+2. **`request_timeout` was per stream but blocked the connection** — the 15 s read budget
+   for one stream stalled every sibling. Fixed in §7.5.
+3. **No admission bound** — pre-fix, `TaskServer` had no semaphore and the accept loop was
    an accidental limit of 1. Parallelizing without a bound would let a peer keep up to
    quinn's default `max_concurrent_bidi_streams` = 100 streams in flight (quinn-proto
-   0.11.19 `config/transport.rs:373`; no custom `TransportConfig` is set â€”
+   0.11.19 `config/transport.rs:373`; no custom `TransportConfig` is set —
    `ocn-core/src/identity.rs:134,214`). At the 10 MiB wire limit that is a large memory
-   exposure, so the semaphore in Â§7.5 is mandatory, not optional. `serve_connection` is
+   exposure, so the semaphore in §7.5 is mandatory, not optional. `serve_connection` is
    still spawned per connection without a cap, so many stalled connections multiply the
    same exposure; that remains open.
-4. **Timeout does not stop work** â€” `spawn_blocking` cannot be cancelled, so the hashing
+4. **Timeout does not stop work** — `spawn_blocking` cannot be cancelled, so the hashing
    continues detached while the cache is marked `Failed`. Parallelism turns this from a
    rare oddity into accumulated background CPU load. The permit is now held until the
-   blocking closure really ends (Â§7.5), which fixes accounting but not the wasted CPU.
-5. **`ResourceManager` is not wired into the server** â€” `resource_manager.rs` is only used
+   blocking closure really ends (§7.5), which fixes accounting but not the wasted CPU.
+5. **`ResourceManager` is not wired into the server** — `resource_manager.rs` is only used
    by its own tests and `tests/integration_tests.rs`. `TaskDescriptor::resource_requirements`
    (`server.rs:232-236`) is ignored at runtime. Out of scope here, but it means the
    semaphore is currently the only resource control.
@@ -323,7 +325,7 @@ Cross-check with the accepted single-device evidence
 ### 7.5 Implemented change
 
 Applied to `ocn-compute/src/server.rs` and `ocn-compute/src/deduplication.rs`. No wire,
-auth, or client change. The snippet below records the 2026-11-27 change; Â§7.10 records the
+auth, or client change. The snippet below records the 2026-11-27 change; §7.10 records the
 2026-11-30 resource-isolation extension that supersedes its admission path.
 
 ```rust
@@ -365,7 +367,7 @@ Details that matter:
 **Updated 2026-11-30 (MS-Resource-Isolation).** The admission guard now owns one permit
 per layer (connection, node, global) and is moved into the timeout reaper as a whole. The
 per-connection bucket is local to `serve_connection`, and the per-node bucket is shared
-weakly across connections. Details in Â§7.10.
+weakly across connections. Details in §7.10.
 
 **Single-flight deduplication (implemented).** Parallelizing would otherwise turn a
 concurrent duplicate into `ALREADY_RUNNING` (error 10) instead of a replay. The cache now
@@ -403,13 +405,13 @@ identical afterwards).
 
 | Test | Asserts | Pre-fix | Post-fix |
 |---|---|---|---|
-| `stalled_stream_does_not_block_sibling` | stalled 4096 B stream + sibling task; sibling completes in < 2 s | **FAILED** â€” timed out after 3 s | PASSED |
-| `eight_concurrent_tasks_scale` | 8 Ã— 4 MiB; `max/min` latency < 2.0, `peak_inflight >= 2`, `execution_count == 8` | **FAILED** â€” spread 4.58, peak 1 | PASSED â€” spread â‰ˆ 1.1 |
+| `stalled_stream_does_not_block_sibling` | stalled 4096 B stream + sibling task; sibling completes in < 2 s | **FAILED** — timed out after 3 s | PASSED |
+| `eight_concurrent_tasks_scale` | 8 Ã— 4 MiB; `max/min` latency < 2.0, `peak_inflight >= 2`, `execution_count == 8` | **FAILED** — spread 4.58, peak 1 | PASSED — spread ≈ 1.1 |
 | `duplicate_id_concurrent_is_coalesced` | same id on two streams at once: both succeed, equal hash, exactly one `duplicate == false`, `execution_count == 1` | PASSED (serial replay) | PASSED (coalesced) |
-| `stalled_stream_does_not_consume_sibling_timeout` | 4 sibling tasks with a 1 s budget while a stream stalls | **FAILED** â€” timed out after 1 s | PASSED |
+| `stalled_stream_does_not_consume_sibling_timeout` | 4 sibling tasks with a 1 s budget while a stream stalls | **FAILED** — timed out after 1 s | PASSED |
 | `connection_interruption_isolation` | 4 tasks in flight, connection closed, new connection verified | PASSED | PASSED |
 | `semaphore_permits_released_after_cancelled_streams` | 4 reset streams, then 6 tasks with only 2 permits | PASSED | PASSED |
-| `inflight_limit_is_enforced` | limit 3, 8 Ã— 4 MiB: `peak <= 3` and `>= 2` | **FAILED** â€” peak 1 | PASSED â€” peak 3 |
+| `inflight_limit_is_enforced` | limit 3, 8 Ã— 4 MiB: `peak <= 3` and `>= 2` | **FAILED** — peak 1 | PASSED — peak 3 |
 
 Assertions are ratios and ceilings (`max/min`, "under 2 s"), not host-specific
 milliseconds, so they stay valid on smaller machines.
@@ -422,15 +424,15 @@ Log: `artifacts/ms-real-device/concurrency-probe.log` (both the before and after
 | Measurement | Before | After |
 |---|---|---|
 | Stalled stream vs. sibling task | 14,797.1 ms | **0.8 ms** |
-| 8 Ã— 4 MiB latency spread (`max/min`) | 4.00 (160 â†’ 639 ms) | **1.09** (298 â†’ 326 ms) |
+| 8 Ã— 4 MiB latency spread (`max/min`) | 4.00 (160 → 639 ms) | **1.09** (298 → 326 ms) |
 | 8 Ã— 4 MiB wall time | 666.4 ms | **351.0 ms** |
 | All results verified, `execution_count` | 10 / 10 ok | 10 / 10 ok |
 
 End-to-end through the shipped `ocn-compute` binary, two processes, `--scenario all`
 (`artifacts/ms-real-device/concurrency-after-fix-report.json`): 16/16 tasks passed, exit
 code 0, connect 6.1 ms. The 8 Ã— 256 KiB `concurrent` scenario is now **bandwidth-bound**
-(2 MiB of results over one congestion-controlled connection): wall 30.1 â†’ 24.8 ms and
-spread 8.5â€“24.4 â†’ 7.8â€“20.3 ms. That scenario is a poor discriminator after the fix, which
+(2 MiB of results over one congestion-controlled connection): wall 30.1 → 24.8 ms and
+spread 8.5–24.4 → 7.8–20.3 ms. That scenario is a poor discriminator after the fix, which
 is why the 4 MiB probe and `peak_inflight` are the primary evidence.
 
 ### 7.9 Remaining risks and unverified assumptions
@@ -494,7 +496,7 @@ connection, host default global = 12):
 
 Both configs admit all eight tasks together (peak 8), produce no timeouts and differ by
 under 1 %, so the defaults do not regress the documented eight-way concurrency. Absolute
-latencies are debug-build CPU-hashing numbers and are not comparable to Â§7.8.
+latencies are debug-build CPU-hashing numbers and are not comparable to §7.8.
 
 The execution-timeout reaper path has no automated test: the executor is pure SHA-256 and
 the minimum request timeout is 1 s, so no payload deterministically outlives its timeout
@@ -502,7 +504,19 @@ without injecting a slow executor.
 
 ## 8. Change log
 
-### 2026-12-01 â€” fabric seed peers, coordinator and shard checkpoints
+### 2026-12-01 — lease fencing, discovery probe and benchmark
+
+- `TaskQueue`: `lease_generation` increments on every lease; `complete_with_generation` /
+  `fail_with_generation` reject stale results (`OCN_QUEUE_FENCED`). Unit test covers an
+  expired lease re-leased by another worker.
+- Discovery sends a probe heartbeat; peers learn the source address and answer with unicast
+  heartbeats. Verified to be interface-dependent; `--fabric-peer` remains authoritative.
+- New `bench` command: local vs remote medians for an `npc_ai` payload. First measurement:
+  local 0.013 ms, remote 0.967 ms, speedup 0.01 (network-dominated, no speedup claim).
+- Added Linux milestones to §9 (build, Linux↔Android, Linux↔Windows, Linux↔Linux).
+- Repaired double-encoded UTF-8 characters in this document.
+
+### 2026-12-01 — fabric seed peers, coordinator and shard checkpoints
 
 - `--fabric-peer <ip>:53530` makes the server send every heartbeat to explicit peers as
   well as the multicast group. Verified with Wi-Fi disabled: the Windows client discovered
@@ -516,17 +530,17 @@ without injecting a slow executor.
 - Repository: Android Gradle/APK build output is no longer tracked (13 Android source and
   prebuilt files remain).
 
-### 2026-12-01 â€” bidirectional Windows â†” Android validation
+### 2026-12-01 — bidirectional Windows ↔ Android validation
 
 - Rebuilt the arm64 CLI against wire v2 and verified both roles on the same binary.
-- Windows â†’ Android: connect 12.9 ms, `small` 3.1 ms. Android â†’ Windows: connect 23.1 ms,
+- Windows → Android: connect 12.9 ms, `small` 3.1 ms. Android → Windows: connect 23.1 ms,
   `small` 4.3 ms. Simultaneous submissions succeeded in both directions.
 - Both servers restarted with unchanged fingerprints and both clients reconnected.
 - Noted limitation: fabric multicast over USB tether is one-way (Android sees Windows,
   Windows does not see Android), so restart checks used explicit endpoints.
-- Added **Game Compute SDK** to Â§9 as a long-term item; no game workload is implemented.
+- Added **Game Compute SDK** to §9 as a long-term item; no game workload is implemented.
 
-### 2026-12-01 â€” repository wrap-up
+### 2026-12-01 — repository wrap-up
 
 - Untracked Android Gradle caches, APK intermediates and captured log files; `.gitignore`
   now covers `/android/.gradle/`, `/android/app/build/`, `*.log` and the old root logs.
@@ -537,7 +551,7 @@ without injecting a slow executor.
 - README documents packaging, CI, licence and the current milestone table.
 - No behaviour changes in this commit.
 
-### 2026-12-01 â€” Resource admission, sharding and result verification
+### 2026-12-01 — Resource admission, sharding and result verification
 
 - `TaskServer::with_resource_strategy`: `ResourceManager` now gates execution with a host
   snapshot; rejections use the new `RESOURCE_EXHAUSTED (11)` code. CLI exposes
@@ -551,7 +565,7 @@ without injecting a slow executor.
   distances `[4,0,4,2]`); a server started with `--max-ram-percent 1` rejected a task with
   `error_code=11` and `High RAM usage: 83.2% (limit: 1.0%)`.
 
-### 2026-11-30 â€” Predictive load (EWMA) and queue dependencies
+### 2026-11-30 — Predictive load (EWMA) and queue dependencies
 
 - `ocn-core/src/fabric.rs`: `NodeRecord.cpu_load_ewma_pct` updated on every heartbeat
   (alpha 0.3); `predicted_load()` and `peer_score_with()` let callers rank with the smoothed
@@ -563,7 +577,7 @@ without injecting a slow executor.
 - Verified: a priority-9 child waited for a priority-1 parent; two nodes reported
   `load=30/24` and `ewma=26/26` in `registry.json`.
 
-### 2026-11-30 â€” Concurrent drain workers and the `npc_ai` workload
+### 2026-11-30 — Concurrent drain workers and the `npc_ai` workload
 
 - `ocn-compute drain --workers N`: discovery happens once, then N workers share the queue
   through an async mutex; each worker leases, executes and records its own task.
@@ -575,7 +589,7 @@ without injecting a slow executor.
   task executed through the queue; a loopback test asserts the distances result.
 - Remaining: server-side queue, retry across discovery failures, GPU probe.
 
-### 2026-11-30 â€” Queue backoff and CPU-load-aware ranking
+### 2026-11-30 — Queue backoff and CPU-load-aware ranking
 
 - `ocn-compute/src/queue.rs`: failed attempts now set `available_at_unix_ms` with
   exponential backoff (2 s, 4 s, 8 s, ... capped at 60 s); `next_ready` respects it.
@@ -586,7 +600,7 @@ without injecting a slow executor.
   nodes reported `cpu_load_pct` in `registry.json`.
 - Concurrent drain workers and a server-side queue are still pending.
 
-### 2026-11-30 â€” MS-Task-Queue: persistent queue and drain loop
+### 2026-11-30 — MS-Task-Queue: persistent queue and drain loop
 
 - `ocn-compute/src/queue.rs`: `TaskQueue` / `QueuedTask` with priority ordering
   (priority, creation time, task id), leases with expiry, retry until `max_attempts`,
@@ -598,7 +612,7 @@ without injecting a slow executor.
   with no server online a task retried three times and finished `failed` with `attempts=3`.
 - Missing: retry backoff, concurrent workers, and a server-side queue.
 
-### 2026-11-30 â€” MS-Compute-Fabric: candidate ranking and failover
+### 2026-11-30 — MS-Compute-Fabric: candidate ranking and failover
 
 - `ocn-core/src/fabric.rs`: `peer_score` ranks by available memory, then CPU cores.
 - `ocn-node/src/bin/ocn-compute.rs`: discovery now collects all paired candidates (one
@@ -609,7 +623,7 @@ without injecting a slow executor.
   task. Connect failures move to the next candidate.
 - A persistent task queue and server-side preemption are still pending.
 
-### 2026-11-30 â€” MS-Compute-Fabric: client auto-selection
+### 2026-11-30 — MS-Compute-Fabric: client auto-selection
 
 - `FabricHeartbeat` now carries `listen_port` and `listen_addr`; clients resolve the
   endpoint from the advertised address, or from the datagram source IP when the server
@@ -624,7 +638,7 @@ without injecting a slow executor.
   failed with a clear timeout message.
 - Scheduler/queue integration and multi-node selection policy are still pending.
 
-### 2026-11-30 â€” MS-Compute-Fabric: heartbeat transport
+### 2026-11-30 — MS-Compute-Fabric: heartbeat transport
 
 - `ocn-core/src/fabric.rs`: `FabricHeartbeat`, multicast socket (`239.255.42.99:53530`,
   `SO_REUSEADDR`), `send_heartbeat` / `recv_heartbeat`.
@@ -636,7 +650,7 @@ without injecting a slow executor.
 - Heartbeats are unauthenticated LAN advertisements and must not be treated as trust.
   Scheduler integration, queue and preemption are still pending.
 
-### 2026-11-30 â€” MS-Compute-Fabric: registry and resource snapshot
+### 2026-11-30 — MS-Compute-Fabric: registry and resource snapshot
 
 - `ocn-core/src/fabric.rs`: `ResourceSnapshot::collect` (CPU cores, total/available memory;
   CPU load and GPU presence stay `None` when not measured), `NodeRecord`, `NodeStatus`, and
@@ -647,7 +661,7 @@ without injecting a slow executor.
 - Tests: heartbeat transitions (unknown/online/offline/returning), early-timeout guard,
   registry JSON roundtrip, and snapshot sanity.
 
-### 2026-11-30 â€” MS-Offloadable-Workload: task wire v2
+### 2026-11-30 — MS-Offloadable-Workload: task wire v2
 
 - `ocn-core/src/task_wire.rs`: `TASK_WIRE_VERSION` is 2; requests carry `task_kind: u16`
   (`1 = batch_hash`). v1 request frames still decode as batch_hash; unknown versions keep
@@ -659,7 +673,7 @@ without injecting a slow executor.
 - Tests: v1 decode compatibility, kind roundtrip, unknown kind rejection, and the existing
   loopback/concurrency suites all pass. No game-specific workload has been implemented yet.
 
-### 2026-11-30 â€” MS-Node-Management: persistent pairing records
+### 2026-11-30 — MS-Node-Management: persistent pairing records
 
 - `ocn-core/src/identity.rs`: `PeerPairing` gains `load`, `save`, `add`, `remove` and
   `peers`; malformed entries are dropped on load; `init_pairing_store` and
@@ -670,21 +684,21 @@ without injecting a slow executor.
   file contains only node ids and fingerprints (no token).
 - Registry, heartbeat, resource monitor and reputation remain to be implemented.
 
-### 2026-11-30 â€” MS-Android-Node (partial) and cross-device evidence
+### 2026-11-30 — MS-Android-Node (partial) and cross-device evidence
 
 - `ocn-compute` gained an optional `android-jni` feature exposing
   `OcnComputeNode.startServer/stopServer`; the arm64 build runs the real `TaskServer`
   with the normal B-2 handshake.
 - Added the Android app shell (`OcnComputeNode.java`, status and token handling in
   `MainActivity`) and rebuilt `libocn_core.so` / `libocn_compute.so`.
-- Verified Windows client â†’ Android server over USB tethering: 16/16 tasks, 24.6 ms
+- Verified Windows client → Android server over USB tethering: 16/16 tasks, 24.6 ms
   connect, 3,408,040 B in 1000.5 ms. Evidence in
   `artifacts/ms-real-device/android-dual-device-report.json`.
 - Documented the Deco Wi-Fi client isolation, the vivo USB-install restriction, and the
-  Windows inbound-firewall requirement. APK installation and the Androidâ†’Windows
+  Windows inbound-firewall requirement. APK installation and the Android→Windows
   direction remain unverified; no two-Windows claim is made.
 
-### 2026-11-30 â€” B-3 auth error codes and CLI exit codes
+### 2026-11-30 — B-3 auth error codes and CLI exit codes
 
 - `ocn-core/src/messages.rs`: documented `auth_error` codes (0 = none, 1 = invalid
   challenge, 4 = proof mismatch).
@@ -699,7 +713,7 @@ without injecting a slow executor.
   suite passes.
 - B-2 handshake, TLS pinning, message types and framing unchanged. No Git writes.
 
-### 2026-11-30 â€” MS-Resource-Isolation
+### 2026-11-30 — MS-Resource-Isolation
 
 - `ocn-compute/src/server.rs`: replaced the unfinished per-connection/per-node draft with
   three admission layers, shared `Weak`-held per-node buckets, an `AdmissionGuard` that
@@ -714,7 +728,7 @@ without injecting a slow executor.
   `--test quic_loopback`: 7/7.
 - No wire protocol, B-2/B-3, TLS, client verification or Android changes. No Git writes.
 
-### 2026-11-27 â€” same-connection concurrency fix
+### 2026-11-27 — same-connection concurrency fix
 
 - `ocn-compute/src/server.rs`: the accept loop no longer awaits the handler inline. Each
   admitted stream runs in its own task, bounded by `Arc<Semaphore>` with
@@ -729,15 +743,15 @@ without injecting a slow executor.
   accept loop for the 4 discriminating tests, then GREEN.
 - `ocn-compute/Cargo.toml`: added `quinn` as a dev-dependency for the stalled-stream helper.
 - Wire protocol, B-2 authentication, client verification, B-3, and Android untouched.
-- Measured on one host over loopback only: stall 14,797 ms â†’ 0.8 ms, 8 Ã— 4 MiB spread
-  4.00 â†’ 1.09, wall 666 â†’ 351 ms. No dual-device claim.
+- Measured on one host over loopback only: stall 14,797 ms → 0.8 ms, 8 Ã— 4 MiB spread
+  4.00 → 1.09, wall 666 → 351 ms. No dual-device claim.
 - No Git operations were run.
 
-### 2026-11-27 â€” concurrency bottleneck review (read-only)
+### 2026-11-27 — concurrency bottleneck review (read-only)
 
 - Traced the single-connection serialization to `ocn-compute/src/server.rs:59-67`.
 - Measured it with a throwaway probe outside the repository: a stalled stream blocked a
-  sibling task for 14,797 ms; 8 Ã— 4 MiB showed a strictly additive 160â†’639 ms staircase.
+  sibling task for 14,797 ms; 8 Ã— 4 MiB showed a strictly additive 160→639 ms staircase.
 - Logged evidence at `artifacts/ms-real-device/concurrency-probe.log`.
 - Documented secondary bottlenecks: dedup cache clone under the mutex, 15 s per-stream
   read blocking the connection, missing admission bound, non-cancellable blocking work,
@@ -747,7 +761,7 @@ without injecting a slow executor.
 - No production code modified. B-2 unchanged, B-3 still paused, no Android changes,
   no Git operations.
 
-### 2026-11-27 â€” MS-Real-Device (partial)
+### 2026-11-27 — MS-Real-Device (partial)
 
 - Added `ocn-node/src/bin/ocn-compute.rs` with `server` and `client` roles, reusing
   `TaskServer`, `TaskClient`, `QuicConnection`, `QuicTransport`, B-2 auth, and
@@ -761,32 +775,41 @@ without injecting a slow executor.
 
 ## 9. Remaining roadmap (2026-12-01)
 
-Ordered by dependency; none of these are claimed as done.
+Ordered by dependency. Items that were partially completed are marked with what exists.
+Test policy: Wi-Fi interop and Windows-to-Windows runs are excluded from the current matrix
+at the user's request.
 
-1. **Automatic seed exchange** â€” unicast `--fabric-peer` targets now cover one-way
-   multicast (verified over USB tether with Wi-Fi disabled), but peers must be named
-   manually; automatic exchange of seed lists is not implemented.
-2. **Remote queue API** â€” the `coordinator` owns scheduling and leases, but tasks are still
+1. **Automatic seed exchange** — `--fabric-peer` unicast targets are verified, and discovery
+   now sends a probe that lets a peer learn the prober's address and answer with unicast.
+   This is best-effort: both ends must join the same multicast interface, so manual seeds
+   remain the reliable path for mixed transports.
+2. **Remote queue API** — the `coordinator` owns scheduling and leases, but tasks are still
    enqueued through a local queue file on the coordinator host; a network submit/status
    protocol is missing.
-3. **Generic checkpoints** â€” `shard --checkpoint` resumes completed `npc_ai` parts; there
+3. **Generic checkpoints** — `shard --checkpoint` resumes completed `npc_ai` parts; there
    is no per-workload checkpoint trait, and `batch_hash`/future workloads cannot resume
    mid-execution.
-4. **Migration + fencing** â€” depends on checkpoints; needs lease generations so a
-   reconnected node cannot submit stale results.
-5. **Non-deterministic verification** â€” `npc_ai` and `batch_hash` are deterministic;
+4. **Migration** — lease fencing generations exist (stale completions are rejected), but
+   there is no flow that moves a task from node A to node B using a checkpoint.
+5. **Non-deterministic verification** — `npc_ai` and `batch_hash` are deterministic;
    sampling/consensus for AI or physics outputs is not implemented.
-6. **OCN Mind integration** â€” `ocn-mind` is not wired into node selection; its Granite TTM
+6. **OCN Mind integration** — `ocn-mind` is not wired into node selection; its Granite TTM
    provider is still a simulated predictor, not a real forward pass.
-7. **GPU runtime** â€” no GPU probe or backend; `gpu_present` is always `null`.
-8. **P2P / relay** â€” LAN multicast only; no NAT traversal or relay.
-9. **Two-Windows real-device acceptance** â€” blocked on a second Windows PC.
-10. **Android APK deployment** â€” arm64 binary is verified, but the APK cannot be installed
+7. **GPU runtime** — no GPU probe or backend; `gpu_present` is always `null`.
+8. **P2P / relay** — LAN multicast only; no NAT traversal or relay.
+9. **Two-Windows real-device acceptance** — blocked on a second Windows PC.
+10. **Android APK deployment** — arm64 binary is verified, but the APK cannot be installed
     on the test device until "Install via USB" is allowed; background service is unverified.
-11. **Benchmarks** â€” no measured remote-vs-local speedup numbers yet.
-12. **Formal packaging** â€” only the portable zip exists; no MSI/installer, code signing or
+11. **Benchmark matrix** — `bench` reports local vs remote medians (first result: local
+    0.013 ms vs remote 0.967 ms for a 168-byte `npc_ai` payload, i.e. no speedup); larger
+    payloads, multiple nodes and split/merge overhead are not measured yet.
+12. **Formal packaging** — only the portable zip exists; no MSI/installer, code signing or
     automatic updates.
-13. **Game Compute SDK** â€” distributed game workloads (NPC AI offload first), adapter
+13. **Game Compute SDK** — distributed game workloads (NPC AI offload first), adapter
     contract and mandatory local fallback. Depends on a stable scheduler/DAG and a real
     long-running workload; not started. The existing `npc_ai` workload is the first
     building block, not a game integration.
+14. **Linux node build** — no Linux build or service packaging has been produced.
+15. **Linux ↔ Android validation** — not tested.
+16. **Linux ↔ Windows validation** — not tested.
+17. **Linux ↔ Linux validation** — not tested.
