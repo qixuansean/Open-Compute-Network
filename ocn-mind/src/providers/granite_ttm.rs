@@ -186,6 +186,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "requires a local Python runtime and the Granite TTM model files"]
     async fn test_granite_ttm_full_chain() {
         let provider = GraniteTTMProvider::new(NodeId("node-1".into()));
         
