@@ -370,6 +370,10 @@ struct ShardArgs {
     /// Resume from / save completed shard results here.
     #[arg(long)]
     checkpoint: Option<PathBuf>,
+
+    /// Explicit peer as NODE_ID@ADDR@FINGERPRINT (repeatable); skips discovery.
+    #[arg(long = "peer", value_name = "NODE@ADDR@FINGERPRINT")]
+    peers: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -2132,15 +2136,44 @@ async fn run_shard(args: ShardArgs) -> anyhow::Result<()> {
     let pairing_file = identity_dir.join("peers.json");
     init_pairing_store(&pairing_file).context("load pairing store")?;
 
-    let candidates = rank_candidates_with_history(
-        discover_paired_peers(
-            Duration::from_secs(args.discover_timeout_secs.max(1)),
-            &args.node_id,
-            &identity.fingerprint,
+    let candidates = if args.peers.is_empty() {
+        rank_candidates_with_history(
+            discover_paired_peers(
+                Duration::from_secs(args.discover_timeout_secs.max(1)),
+                &args.node_id,
+                &identity.fingerprint,
+            )
+            .await?,
+            &identity_dir,
         )
-        .await?,
-        &identity_dir,
-    );
+    } else {
+        let mut explicit = Vec::with_capacity(args.peers.len());
+        {
+            let mut store = get_pairing_store()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for peer in &args.peers {
+                let mut parts = peer.split('@');
+                let (Some(node_id), Some(addr), Some(fingerprint)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    anyhow::bail!("invalid --peer '{peer}', expected NODE_ID@ADDR@FINGERPRINT");
+                };
+                validate_fingerprint(fingerprint)?;
+                store.add(node_id, fingerprint);
+                explicit.push(PeerCandidate {
+                    node_id: node_id.to_string(),
+                    fingerprint: fingerprint.to_string(),
+                    addr: addr
+                        .parse::<SocketAddr>()
+                        .with_context(|| format!("invalid --peer address '{addr}'"))?,
+                    resources: ResourceSnapshot::default(),
+                });
+            }
+        }
+        save_pairing_store(&pairing_file).context("save pairing store")?;
+        explicit
+    };
     if candidates.is_empty() {
         anyhow::bail!("no paired compute node advertised within the discovery timeout");
     }

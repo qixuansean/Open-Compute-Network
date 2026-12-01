@@ -360,6 +360,7 @@ cargo test --workspace
 | `ocn-node/` | Node binary and the `ocn-compute` CLI (`server`, `client`, `enqueue`, `drain`, `shard`) |
 | `ocn-mind/` | Local inference runtime (not yet wired into the scheduler) |
 | `android/` | Android app shell, JNI bindings and arm64 libraries |
+| `docs/` | Compatibility matrix and design notes |
 | `scripts/` | Packaging helpers |
 | `artifacts/ms-real-device/` | Captured validation logs and JSON reports |
 | `PROJECT_STATUS.md` | Single source of truth for milestone and evidence status |

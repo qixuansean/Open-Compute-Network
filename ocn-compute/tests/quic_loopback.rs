@@ -28,7 +28,8 @@ use ocn_core::{
 use sha2::{Digest, Sha256};
 
 const TOKEN: &str = "ocn-secret-2026";
-static NEXT_PORT: AtomicU16 = AtomicU16::new(46100);
+// Stay below Hyper-V/WSL reserved ranges; 46xxx+ is excluded on some Windows hosts.
+static NEXT_PORT: AtomicU16 = AtomicU16::new(26000);
 static NEXT_NODE: AtomicU16 = AtomicU16::new(0);
 
 type ServerRx = tokio::sync::mpsc::Receiver<(OCNPacket, Box<dyn ConnectionHandle>)>;

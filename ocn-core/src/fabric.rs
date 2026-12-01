@@ -54,6 +54,8 @@ pub async fn open_fabric_socket(port: u16) -> anyhow::Result<UdpSocket> {
         Some(socket2::Protocol::UDP),
     )?;
     socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
     let std_socket: std::net::UdpSocket = socket.into();

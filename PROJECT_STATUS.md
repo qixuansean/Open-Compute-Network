@@ -24,7 +24,7 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Resource-Admission | **IMPLEMENTED** | `ResourceManager` wired into `TaskServer`; over-limit tasks rejected with `RESOURCE_EXHAUSTED (11)` |
 | MS-Distributed-Shards | **IMPLEMENTED (`npc_ai`)** | Split, per-part verification, merge and checkpoint resume verified |
 | MS-Benchmarks | **IMPLEMENTED (basic)** | `bench` reports local vs remote medians; only tiny `npc_ai` payloads measured |
-| MS-Linux-Node | **NOT STARTED** | Linux build and Linux↔Android/Windows/Linux matrix pending |
+| MS-Linux-Node | **PARTIAL** | WSL Ubuntu build and Linux↔Android/Windows/Linux matrix verified; native Linux packaging pending |
 
 ## 2. MS-Real-Device deliverables
 
@@ -504,6 +504,20 @@ without injecting a slow executor.
 
 ## 8. Change log
 
+### 2026-12-01 — three-platform compatibility matrix
+
+- Windows, WSL Ubuntu and Android instances ran as independent nodes; WSL2 was switched to
+  mirrored networking so it shares the Windows tether interface.
+- 9/9 directed combinations passed with real QUIC, B-2 authentication and result
+  re-hashing; Windows↔WSL uses `127.0.0.1`, external nodes use `10.130.231.66`.
+- A 6-agent `npc_ai` batch was split into 3 parts across Windows, WSL and Android
+  (`verified_parts=3`, `merged_verified=true`).
+- Node exit/recovery passed for all three platforms; three concurrent cross-platform
+  submissions passed.
+- Discovery limitation recorded: WSL cannot bind fabric UDP 53530 under mirrored mode
+  (`EADDRINUSE`), so the matrix uses explicit endpoints; `shard --peer` was added.
+- Full details: [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md).
+
 ### 2026-12-01 — coordinator HTTP API and Linux CI
 
 - `coordinator --api-bind/--api-token`: HTTP/JSON control API (`/health`, `/tasks`,
@@ -818,7 +832,8 @@ at the user's request.
     contract and mandatory local fallback. Depends on a stable scheduler/DAG and a real
     long-running workload; not started. The existing `npc_ai` workload is the first
     building block, not a game integration.
-14. **Linux node build** — no Linux build or service packaging has been produced.
-15. **Linux ↔ Android validation** — not tested.
-16. **Linux ↔ Windows validation** — not tested.
-17. **Linux ↔ Linux validation** — not tested.
+14. **Linux node build** — the WSL Ubuntu build is verified and participates in the matrix;
+    a native Linux distribution/package and service unit are still missing.
+15. **Linux ↔ Android validation** — verified through WSL (mirrored networking).
+16. **Linux ↔ Windows validation** — verified through WSL (`127.0.0.1` path).
+17. **Linux ↔ Linux validation** — verified with two independent WSL processes.

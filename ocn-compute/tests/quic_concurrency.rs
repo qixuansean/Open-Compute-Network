@@ -31,7 +31,9 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 const TOKEN: &str = "ocn-concurrency-2026";
-static NEXT_PORT: AtomicU16 = AtomicU16::new(46300);
+// Start below the ranges Hyper-V/WSL reserve on some Windows hosts (46xxx+ can be
+// excluded, which makes every bind in the old 46300 base fail).
+static NEXT_PORT: AtomicU16 = AtomicU16::new(25000);
 static NEXT_NODE: AtomicU16 = AtomicU16::new(0);
 
 fn unique_node(prefix: &str) -> String {
