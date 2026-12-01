@@ -13,8 +13,13 @@ additional status reports; update that file instead.
 | B-2 identity authentication | **CLOSED** (implemented, unchanged) |
 | B-3 auth error codes / exit codes | **CLOSED** — AuthResult carries a non-zero error code; the CLI exits non-zero on auth failure |
 | MS-Compute-Loopback | **COMPLETE** — 7/7 real-QUIC loopback tests pass |
-| MS-Real-Device | **IN PROGRESS** — Windows + Android cross-device run verified; two-Windows run still pending |
-| MS-Android-Node | **PARTIAL** — arm64 node executes real tasks; APK install blocked on the test device; Android→Windows direction unverified |
+| MS-Resource-Isolation | **COMPLETE** — three admission layers, shared per-node buckets |
+| MS-Resource-Admission | **COMPLETE** — host CPU/RAM gate with `RESOURCE_EXHAUSTED (11)` |
+| MS-Compute-Fabric | **COMPLETE (LAN)** — heartbeat, registry, offline detection, discovery, EWMA ranking |
+| MS-Task-Queue | **PARTIAL** — priority, leases, backoff, DAG, concurrent `drain`; server-side queue missing |
+| MS-Distributed-Shards | **IMPLEMENTED (`npc_ai`)** — split, verify, merge |
+| MS-Real-Device | **IN PROGRESS** — Windows → Android verified; Android → Windows and two-Windows pending |
+| MS-Android-Node | **PARTIAL** — arm64 binary verified; APK install blocked on the test device |
 
 ## Security posture
 
@@ -303,13 +308,33 @@ cargo test --workspace
 
 | Path | Purpose |
 |---|---|
-| `ocn-core/` | QUIC transport, B-2 auth, task wire protocol, identity |
-| `ocn-compute/` | Task DTOs, executor, deduplication, QUIC task server/client |
-| `ocn-node/` | Node binary and the `ocn-compute` real-device CLI |
-| `ocn-mind/` | Local inference runtime |
+| `ocn-core/` | QUIC transport, B-2 auth, task wire protocol, identity, fabric |
+| `ocn-compute/` | Task DTOs, workloads, executor, queue, deduplication, server/client |
+| `ocn-node/` | Node binary and the `ocn-compute` CLI (`server`, `client`, `enqueue`, `drain`, `shard`) |
+| `ocn-mind/` | Local inference runtime (not yet wired into the scheduler) |
 | `android/` | Android app shell, JNI bindings and arm64 libraries |
+| `scripts/` | Packaging helpers |
 | `artifacts/ms-real-device/` | Captured validation logs and JSON reports |
 | `PROJECT_STATUS.md` | Single source of truth for milestone and evidence status |
 
 Android participates through MS-Android-Node. Do not change the wire protocol, B-2
 authentication, or TLS pinning from the Android side without updating the desktop nodes.
+
+## Packaging
+
+```powershell
+.\scripts\package.ps1            # -> dist\ocn-compute-<stamp>-win-x64.zip
+```
+
+The zip contains the release binary, README, LICENSE and a quickstart. It is deliberately
+a portable package, not an installer: identity, pairing and directory layout are still
+changing while the queue/migration milestones are in progress.
+
+## CI
+
+`.github/workflows/ci.yml` runs `cargo test --workspace` and a release build on
+`windows-latest` for every push and pull request.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

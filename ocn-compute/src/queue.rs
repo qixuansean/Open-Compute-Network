@@ -1,4 +1,4 @@
-//! Persistent priority queue for offloadable tasks.
+﻿//! Persistent priority queue for offloadable tasks.
 //!
 //! The queue only stores intent and state. It does not execute anything: a scheduler
 //! leases the next ready task, runs it elsewhere, and reports completion or failure.
@@ -302,7 +302,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("ocn_queue_{}_{unique}", std::process::id()));
+        // Write under the crate target directory: the shared OS temp directory can be
+        // locked down by antivirus or endpoint policy on developer machines.
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..").join("target")
+            .join(format!("test-queue-{}-{unique}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("queue.json");
 
@@ -310,10 +314,12 @@ mod tests {
         queue.enqueue(task("a", 3, 100));
         queue.lease("a", 500);
         // Windows antivirus can briefly lock a freshly created file; retry before failing.
-        for attempt in 0..3 {
+        for attempt in 0..10 {
             match queue.save(&path) {
                 Ok(()) => break,
-                Err(error) if attempt == 2 => panic!("save queue: {error}"),
+                Err(error) if attempt == 9 => {
+                    panic!("save queue to {}: {error}", path.display())
+                }
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
             }
         }

@@ -49,9 +49,19 @@ async fn red_b3_binary_exits_nonzero_after_auth_failure() {
     let (addr, _rx) = bound.expect("bind rejecting server");
 
     let exe = env!("CARGO_BIN_EXE_ocn-node");
+    // Keep the child's identity files inside the workspace: a shared OS temp directory can
+    // be write-restricted on hardened machines and would make this test flaky.
+    let scratch = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("target")
+        .join("test-tmp");
+    std::fs::create_dir_all(&scratch).expect("create test scratch dir");
+
     let run = tokio::time::timeout(
         Duration::from_secs(90),
         tokio::process::Command::new(exe)
+            .env("TEMP", &scratch)
+            .env("TMP", &scratch)
             .args([
                 "--node-id",
                 "node-red-client",

@@ -1,4 +1,4 @@
-#[cfg(test)]
+﻿#[cfg(test)]
 mod tests {
     use crate::{NodeIdentity, generate_secure_nonce, generate_secure_nonce_128, FixedHeader, HEADER_SIZE, PendingChallengeStore, ReplayCache, derive_session_auth_key, compute_auth_proof, OCNPacket, OCNMsgType, MAX_PACKET_SIZE};
     use std::time::Duration;
@@ -116,7 +116,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_identity_generation_and_persistence() {
-        let temp_dir = std::env::temp_dir().join("ocn_test_id");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..").join("target")
+            .join("test-tmp")
+            .join(format!("identity-{}-{unique}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
 
         let identity1 = NodeIdentity::load_or_generate("test-node-persist", &temp_dir).expect("Generation failed");

@@ -1,6 +1,25 @@
+# Rust build output
 /target/
-/Cargo.lock
 **/*.rs.bk
+
+# Portable package output
+/dist/
+
+# Android build output (Gradle caches, APK, intermediates)
+/android/.gradle/
+/android/app/build/
+/android/build/
+
+# Captured logs and throwaway command output
+*.log
+/install_logs.txt
+/bidirectional_log.txt
+/launch_log.txt
+/launch_log_fresh.txt
+/logcat_output.txt
+/check.out
+
+# Local tooling and secrets
 **/.DS_Store
 Thumbs.db
 .vs/
@@ -10,6 +29,5 @@ Thumbs.db
 *.token
 *.secret
 *.env
-*.log
 temp/
 tmp/

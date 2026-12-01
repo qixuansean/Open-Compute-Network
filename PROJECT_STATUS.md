@@ -3,7 +3,7 @@
 Single source of truth for milestone status, evidence, and open items.
 Update this file instead of creating additional reports.
 
-Last updated: 2026-11-27
+Last updated: 2026-12-01
 Repository: `C:\Users\qixua\Desktop\OCN`
 
 ## 1. Milestone status
@@ -494,6 +494,17 @@ without injecting a slow executor.
 
 ## 8. Change log
 
+### 2026-12-01 — repository wrap-up
+
+- Untracked Android Gradle caches, APK intermediates and captured log files; `.gitignore`
+  now covers `/android/.gradle/`, `/android/app/build/`, `*.log` and the old root logs.
+- Removed accidental shell-redirect artifacts from the repository root.
+- `Cargo.lock` is now tracked (this is a binary workspace).
+- Added `LICENSE` (MIT), `.github/workflows/ci.yml` (tests + release build on
+  `windows-latest`) and `scripts/package.ps1` (portable zip, not an installer).
+- README documents packaging, CI, licence and the current milestone table.
+- No behaviour changes in this commit.
+
 ### 2026-12-01 — Resource admission, sharding and result verification
 
 - `TaskServer::with_resource_strategy`: `ResourceManager` now gates execution with a host
@@ -715,3 +726,28 @@ without injecting a slow executor.
 - Added `README.md` and this status document.
 - Verified single-device two-process flow and a LAN-interface bind on one host.
 - No Android changes. No Git operations. B-2 code unchanged. B-3 untouched.
+
+## 9. Remaining roadmap (2026-12-01)
+
+Ordered by dependency; none of these are claimed as done.
+
+1. **Bidirectional roles** — Windows → Android is verified; Android → Windows and a
+   simultaneous two-way submission still need a run with the current wire-v2 binary.
+2. **Server-side queue** — the queue is client-side (`drain`). A coordinator node that owns
+   task state and leases is still missing.
+3. **Checkpoint / resume** — no serialized workload state yet; the `npc_ai` BFS would need
+   frontier/visited-set persistence.
+4. **Migration + fencing** — depends on checkpoints; needs lease generations so a
+   reconnected node cannot submit stale results.
+5. **Non-deterministic verification** — `npc_ai` and `batch_hash` are deterministic;
+   sampling/consensus for AI or physics outputs is not implemented.
+6. **OCN Mind integration** — `ocn-mind` is not wired into node selection; its Granite TTM
+   provider is still a simulated predictor, not a real forward pass.
+7. **GPU runtime** — no GPU probe or backend; `gpu_present` is always `null`.
+8. **P2P / relay** — LAN multicast only; no NAT traversal or relay.
+9. **Two-Windows real-device acceptance** — blocked on a second Windows PC.
+10. **Android APK deployment** — arm64 binary is verified, but the APK cannot be installed
+    on the test device until "Install via USB" is allowed; background service is unverified.
+11. **Benchmarks** — no measured remote-vs-local speedup numbers yet.
+12. **Formal packaging** — only the portable zip exists; no MSI/installer, code signing or
+    automatic updates.

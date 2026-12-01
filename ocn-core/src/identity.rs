@@ -1,4 +1,4 @@
-use rcgen::{CertificateParams, KeyPair};
+﻿use rcgen::{CertificateParams, KeyPair};
 use ring::digest::{Context, SHA256};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::collections::HashSet;
@@ -418,11 +418,16 @@ mod pairing_store_tests {
     use std::path::PathBuf;
 
     fn temp_path(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ocn_pairing_{}_{}",
-            label,
-            std::process::id()
-        ));
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        // Keep test state under the crate target directory; the OS temp directory can be
+        // restricted by endpoint policy on some machines.
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..").join("target")
+            .join("test-tmp")
+            .join(format!("pairing-{label}-{}-{unique}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir.join("peers.json")
     }

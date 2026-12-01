@@ -1,4 +1,4 @@
-//! Compute fabric: node records, resource snapshots and the local node registry.
+﻿//! Compute fabric: node records, resource snapshots and the local node registry.
 //!
 //! This is the data substrate for scheduling and negotiation. Transport (heartbeat
 //! exchange) is wired separately; the registry only records what it is told and never
@@ -464,7 +464,14 @@ mod tests {
 
     #[test]
     fn registry_roundtrips_through_json() {
-        let dir = std::env::temp_dir().join(format!("ocn_fabric_{}", std::process::id()));
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..").join("target")
+            .join("test-tmp")
+            .join(format!("fabric-{}-{unique}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("registry.json");
 
