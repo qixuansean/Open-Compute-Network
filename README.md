@@ -18,8 +18,9 @@ additional status reports; update that file instead.
 | MS-Compute-Fabric | **COMPLETE (LAN)** — heartbeat, registry, offline detection, discovery, EWMA ranking |
 | MS-Task-Queue | **PARTIAL** — priority, leases, backoff, DAG, concurrent `drain`; server-side queue missing |
 | MS-Distributed-Shards | **IMPLEMENTED (`npc_ai`)** — split, verify, merge |
-| MS-Real-Device | **IN PROGRESS** — Windows → Android verified; Android → Windows and two-Windows pending |
-| MS-Android-Node | **PARTIAL** — arm64 binary verified; APK install blocked on the test device |
+| MS-Real-Device | **IN PROGRESS** — Windows ↔ Android both directions verified, including simultaneous submissions and restart reconnect; two-Windows acceptance pending |
+| MS-Android-Node | **PARTIAL** — arm64 binary verified as both server and client; APK install blocked on the test device |
+| Game Compute SDK | **NOT STARTED** — planned; `npc_ai` is a building block, not a game integration |
 
 ## Security posture
 

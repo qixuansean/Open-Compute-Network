@@ -15,7 +15,7 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Compute-Loopback | **COMPLETE** | 7/7 real-QUIC loopback tests pass |
 | Same-connection concurrency | **IMPLEMENTED** | Bounded spawn-per-stream + single-flight dedup; 7/7 new regression tests pass, see §7 |
 | MS-Resource-Isolation | **IMPLEMENTED** | Three admission layers (connection/node/global), shared per-node buckets, RAII permits; see §7.10 |
-| MS-Real-Device | **IN PROGRESS** | Windows + Android cross-device run verified (§5.1); two-Windows acceptance still pending |
+| MS-Real-Device | **IN PROGRESS** | Windows ↔ Android both directions verified (including simultaneous and restart reconnect); two-Windows acceptance pending |
 | MS-Android-Node | **PARTIAL** | arm64 node executes real tasks over QUIC; APK install blocked on the test device; Android→Windows direction unverified |
 | MS-Node-Management | **IN PROGRESS** | Pairing persistence (`peers.json`) implemented; registry, heartbeat, resource monitor and reputation pending |
 | MS-Offloadable-Workload | **IMPLEMENTED (batch_hash, npc_ai)** | Wire v2 `task_kind`; server dispatch by workload; `npc_ai` deterministic BFS workload verified over QUIC and through the queue |
@@ -169,8 +169,16 @@ Runbook: see the real-device section of [README.md](README.md).
 - Result: 16/16 tasks passed, connect 24.6 ms, 3,408,040 B in 1000.5 ms, 3.25 MiB/s;
   duplicate replay, `INVALID_TASK` (5), and timeout plus recovery behaved as expected.
 - Evidence: `artifacts/ms-real-device/android-dual-device-report.json`.
+- Bidirectional run (2026-12-01, wire v2, USB tether `10.130.231.66` ↔ `10.130.231.139`):
+  - Windows → Android: connect 12.9 ms, small task 3.1 ms.
+  - Android → Windows: connect 23.1 ms, small task 4.3 ms.
+  - Simultaneous submissions in both directions succeeded.
+  - Both servers restarted with the same identity and both clients reconnected (explicit
+    endpoints).
+  - Limitation: discovery over USB tether is one-way — the Android node sees Windows
+    advertisements, but Windows did not receive the Android multicast, so the restart
+    check used explicit endpoints. On Wi-Fi this is also gated by client isolation.
 - Scope: this is Windows + Android, not the two-Windows MS-Real-Device acceptance.
-  Android as a client (Android → Windows) is still unverified.
 
 ## 6. Known behavior and risks
 
@@ -494,6 +502,16 @@ without injecting a slow executor.
 
 ## 8. Change log
 
+### 2026-12-01 — bidirectional Windows ↔ Android validation
+
+- Rebuilt the arm64 CLI against wire v2 and verified both roles on the same binary.
+- Windows → Android: connect 12.9 ms, `small` 3.1 ms. Android → Windows: connect 23.1 ms,
+  `small` 4.3 ms. Simultaneous submissions succeeded in both directions.
+- Both servers restarted with unchanged fingerprints and both clients reconnected.
+- Noted limitation: fabric multicast over USB tether is one-way (Android sees Windows,
+  Windows does not see Android), so restart checks used explicit endpoints.
+- Added **Game Compute SDK** to §9 as a long-term item; no game workload is implemented.
+
 ### 2026-12-01 — repository wrap-up
 
 - Untracked Android Gradle caches, APK intermediates and captured log files; `.gitignore`
@@ -731,8 +749,10 @@ without injecting a slow executor.
 
 Ordered by dependency; none of these are claimed as done.
 
-1. **Bidirectional roles** — Windows → Android is verified; Android → Windows and a
-   simultaneous two-way submission still need a run with the current wire-v2 binary.
+1. **Cross-transport discovery** — both node roles are verified over USB tether, but fabric
+   multicast is one-way there (Windows does not receive Android advertisements); Wi-Fi
+   also needs client isolation disabled. Automatic discovery across mixed transports is
+   still unsolved.
 2. **Server-side queue** — the queue is client-side (`drain`). A coordinator node that owns
    task state and leases is still missing.
 3. **Checkpoint / resume** — no serialized workload state yet; the `npc_ai` BFS would need
@@ -751,3 +771,7 @@ Ordered by dependency; none of these are claimed as done.
 11. **Benchmarks** — no measured remote-vs-local speedup numbers yet.
 12. **Formal packaging** — only the portable zip exists; no MSI/installer, code signing or
     automatic updates.
+13. **Game Compute SDK** — distributed game workloads (NPC AI offload first), adapter
+    contract and mandatory local fallback. Depends on a stable scheduler/DAG and a real
+    long-running workload; not started. The existing `npc_ai` workload is the first
+    building block, not a game integration.
