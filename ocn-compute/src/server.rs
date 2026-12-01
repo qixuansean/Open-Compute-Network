@@ -25,9 +25,10 @@ const DEFAULT_PER_CONNECTION_INFLIGHT: usize = 8;
 /// One shared admission bucket for peers that reach the task layer without an
 /// authenticated node id, so an empty identity can never bypass the node limit.
 const UNAUTHENTICATED_NODE_KEY: &str = "<unauthenticated>";
-use ocn_core::{QuicConnection, TaskRequestFrame, TaskResultFrame, TaskStream, TaskWireError};
+use ocn_core::{QuicConnection, ResourceSnapshot, TaskRequestFrame, TaskResultFrame, TaskStream, TaskWireError};
 
 use crate::deduplication::{CacheCheckResult, TaskDeduplicationCache, TaskExecutionState};
+use crate::resource_manager::{ResourceManager, ResourceStrategy, SystemMetrics};
 use crate::runtime::RuntimeError;
 use crate::task::{
     ExecutionResult, ResourceRequirements, TaskDescriptor, TaskStatus, TaskType,
@@ -53,6 +54,9 @@ pub struct TaskServer {
     node_slots: Mutex<HashMap<String, Weak<Semaphore>>>,
     inflight_now: Arc<AtomicUsize>,
     peak_inflight: AtomicUsize,
+    /// Optional resource-pressure policy applied before execution.
+    resource_strategy: Option<ResourceStrategy>,
+    resource_snapshot: Arc<dyn Fn() -> ResourceSnapshot + Send + Sync>,
 }
 
 impl TaskServer {
@@ -78,7 +82,37 @@ impl TaskServer {
             node_slots: Mutex::new(HashMap::new()),
             inflight_now: Arc::new(AtomicUsize::new(0)),
             peak_inflight: AtomicUsize::new(0),
+            resource_strategy: None,
+            resource_snapshot: Arc::new(ResourceSnapshot::collect),
         }
+    }
+
+    /// Enable resource admission: refuse tasks while the host exceeds these limits.
+    pub fn with_resource_strategy(mut self, strategy: ResourceStrategy) -> Self {
+        self.resource_strategy = Some(strategy);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_resource_snapshot(
+        mut self,
+        snapshot: impl Fn() -> ResourceSnapshot + Send + Sync + 'static,
+    ) -> Self {
+        self.resource_snapshot = Arc::new(snapshot);
+        self
+    }
+
+    fn resource_admission(&self) -> Result<(), String> {
+        let Some(strategy) = &self.resource_strategy else {
+            return Ok(());
+        };
+        let snapshot = (self.resource_snapshot)();
+        let metrics = metrics_from_snapshot(&snapshot);
+        let manager =
+            ResourceManager::new(strategy.clone()).map_err(|error| error.to_string())?;
+        manager
+            .can_accept_task(&metrics)
+            .map_err(|error| error.to_string())
     }
 
     /// Override the stream idle and per-request read timeouts.
@@ -279,6 +313,15 @@ impl TaskServer {
                 return TaskResultFrame::failure(request.task_id.clone(), &self.node_id, code, error);
             }
         };
+
+        if let Err(error) = self.resource_admission() {
+            return TaskResultFrame::failure(
+                request.task_id.clone(),
+                &self.node_id,
+                error_code::RESOURCE_EXHAUSTED,
+                format!("resource admission rejected: {error}"),
+            );
+        }
 
         // Subscribe before checking, so a completion that races with this call is still
         // observed. Only concurrent duplicates actually wait on this receiver.
@@ -518,6 +561,26 @@ impl<'a> TaskClient<'a> {
     }
 }
 
+fn metrics_from_snapshot(snapshot: &ResourceSnapshot) -> SystemMetrics {
+    let cpu_usage = snapshot
+        .cpu_load_pct
+        .map(|load| f32::from(load) / 100.0)
+        .unwrap_or(0.0);
+    let ram_usage = if snapshot.memory_total_mb > 0 {
+        1.0 - (snapshot.memory_available_mb as f32 / snapshot.memory_total_mb as f32)
+    } else {
+        0.0
+    };
+    // Battery and temperature are not measured on desktop hosts; keep them permissive.
+    SystemMetrics {
+        cpu_usage,
+        ram_usage,
+        battery_percent: 100,
+        is_charging: true,
+        temperature_celsius: 25.0,
+    }
+}
+
 fn descriptor_from_request(request: &TaskRequestFrame) -> Result<TaskDescriptor, (u32, String)> {
     let workload = WorkloadKind::from_wire(request.task_kind);
     let task_type = match workload {
@@ -621,6 +684,34 @@ mod tests {
         assert_eq!(server.max_inflight(), 16);
         assert_eq!(server.max_inflight_per_connection(), 3);
         assert_eq!(server.max_inflight_per_node(), 5);
+    }
+
+    #[test]
+    fn resource_admission_rejects_under_pressure() {
+        let server = TaskServer::new("resource-test")
+            .with_resource_strategy(ResourceStrategy {
+                min_battery_percent: 0,
+                require_charging: false,
+                max_temp_celsius: 120.0,
+                cpu_usage_limit: 0.1,
+                ram_usage_limit: 1.0,
+            })
+            .with_resource_snapshot(|| ResourceSnapshot {
+                cpu_cores: 4,
+                cpu_load_pct: Some(50),
+                memory_total_mb: 1_024,
+                memory_available_mb: 1_024,
+                ..ResourceSnapshot::default()
+            });
+
+        let error = server.resource_admission().expect_err("must reject");
+        assert!(error.contains("CPU"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn resource_admission_is_disabled_by_default() {
+        let server = TaskServer::new("resource-test-default");
+        assert!(server.resource_admission().is_ok());
     }
 
     #[test]

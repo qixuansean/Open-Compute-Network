@@ -78,6 +78,8 @@ pub mod error_code {
     pub const UNSUPPORTED_TASK: u32 = 9;
     /// An identical task is already being executed.
     pub const ALREADY_RUNNING: u32 = 10;
+    /// The server refused admission because host resources are under pressure.
+    pub const RESOURCE_EXHAUSTED: u32 = 11;
 }
 
 /// Wire-level validation failure for task frames.

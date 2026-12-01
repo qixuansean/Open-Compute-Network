@@ -21,6 +21,8 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Offloadable-Workload | **IMPLEMENTED (batch_hash, npc_ai)** | Wire v2 `task_kind`; server dispatch by workload; `npc_ai` deterministic BFS workload verified over QUIC and through the queue |
 | MS-Compute-Fabric | **IMPLEMENTED (registry/heartbeat/discovery/ranking/EWMA)** | Heartbeat, registry, offline detection, discovery, load-aware ranking and CPU-load EWMA verified on one host; preemption pending |
 | MS-Task-Queue | **PARTIAL** | Persistent priority queue, leases, backoff, dependencies (DAG) and concurrent `drain` workers verified; server-side queue pending |
+| MS-Resource-Admission | **IMPLEMENTED** | `ResourceManager` wired into `TaskServer`; over-limit tasks rejected with `RESOURCE_EXHAUSTED (11)` |
+| MS-Distributed-Shards | **IMPLEMENTED (`npc_ai`)** | Batch split across nodes, per-part BFS re-verification, merged result verified against a full local run |
 
 ## 2. MS-Real-Device deliverables
 
@@ -199,6 +201,8 @@ Runbook: see the real-device section of [README.md](README.md).
 - Fabric heartbeats are unauthenticated multicast JSON (`239.255.42.99:53530`). They are
   advisory discovery/scheduling hints, not a trust store; a LAN peer can spoof a record.
   Identity still comes from B-2 and `peers.json`.
+- Task error codes now include `RESOURCE_EXHAUSTED (11)`: the server refuses a task while
+  host CPU/RAM exceed `--max-cpu-percent` / `--max-ram-percent`.
 
 ## 7. Same-connection concurrency: root cause, fix, and measurement
 
@@ -489,6 +493,20 @@ the minimum request timeout is 1 s, so no payload deterministically outlives its
 without injecting a slow executor.
 
 ## 8. Change log
+
+### 2026-12-01 — Resource admission, sharding and result verification
+
+- `TaskServer::with_resource_strategy`: `ResourceManager` now gates execution with a host
+  snapshot; rejections use the new `RESOURCE_EXHAUSTED (11)` code. CLI exposes
+  `--max-cpu-percent` (98) and `--max-ram-percent` (95); battery/temperature are permissive
+  placeholders on desktop.
+- `npc_ai`: `split_request`, `merge_results` and `verify` (local BFS re-computation).
+- `ocn-compute shard`: splits a batch across ranked nodes, verifies each part locally,
+  merges in order and verifies the merged result against a full local run.
+- `drain` now re-verifies `npc_ai` results and treats a mismatch as a failed attempt.
+- Verified: two nodes handled 2 shards (`verified_parts=2`, `merged_verified=true`,
+  distances `[4,0,4,2]`); a server started with `--max-ram-percent 1` rejected a task with
+  `error_code=11` and `High RAM usage: 83.2% (limit: 1.0%)`.
 
 ### 2026-11-30 — Predictive load (EWMA) and queue dependencies
 

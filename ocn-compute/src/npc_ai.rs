@@ -18,7 +18,7 @@ use crate::task::{ExecutionResult, TaskDescriptor, TaskStatus};
 const MAX_DIMENSION: usize = 128;
 const MAX_AGENTS: usize = 256;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct NpcRequest {
     width: usize,
     height: usize,
@@ -26,29 +26,24 @@ struct NpcRequest {
     agents: Vec<Agent>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct Agent {
     start: [usize; 2],
     goal: [usize; 2],
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct NpcResult {
     distances: Vec<i64>,
 }
 
-/// Validate and execute one NPC pathfinding batch.
-pub fn execute(payload: &[u8]) -> Result<Vec<u8>, String> {
-    let request: NpcRequest = serde_json::from_slice(payload)
-        .map_err(|error| format!("invalid npc_ai payload: {error}"))?;
+fn validate(request: &NpcRequest) -> Result<(), String> {
     if request.width == 0
         || request.height == 0
         || request.width > MAX_DIMENSION
         || request.height > MAX_DIMENSION
     {
-        return Err(format!(
-            "width and height must be in 1..={MAX_DIMENSION}"
-        ));
+        return Err(format!("width and height must be in 1..={MAX_DIMENSION}"));
     }
     let cells = request.width * request.height;
     if request.grid.len() != cells {
@@ -57,13 +52,25 @@ pub fn execute(payload: &[u8]) -> Result<Vec<u8>, String> {
             request.grid.len()
         ));
     }
-    let grid = request.grid.as_bytes();
-    if grid.iter().any(|cell| *cell != b'.' && *cell != b'#') {
+    if request
+        .grid
+        .bytes()
+        .any(|cell| cell != b'.' && cell != b'#')
+    {
         return Err("grid may only contain '.' and '#'".to_string());
     }
     if request.agents.len() > MAX_AGENTS {
         return Err(format!("at most {MAX_AGENTS} agents are supported"));
     }
+    Ok(())
+}
+
+/// Validate and execute one NPC pathfinding batch.
+pub fn execute(payload: &[u8]) -> Result<Vec<u8>, String> {
+    let request: NpcRequest = serde_json::from_slice(payload)
+        .map_err(|error| format!("invalid npc_ai payload: {error}"))?;
+    validate(&request)?;
+    let grid = request.grid.as_bytes();
 
     let mut distances = Vec::with_capacity(request.agents.len());
     for agent in &request.agents {
@@ -86,6 +93,67 @@ pub fn execute(payload: &[u8]) -> Result<Vec<u8>, String> {
 
     serde_json::to_vec(&NpcResult { distances })
         .map_err(|error| format!("encode npc_ai result: {error}"))
+}
+
+/// Split one batch into `parts` sub-batches with the same grid and a subset of agents.
+pub fn split_request(payload: &[u8], parts: usize) -> Result<Vec<Vec<u8>>, String> {
+    let request: NpcRequest = serde_json::from_slice(payload)
+        .map_err(|error| format!("invalid npc_ai payload: {error}"))?;
+    validate(&request)?;
+    if request.agents.is_empty() {
+        return Ok(vec![payload.to_vec()]);
+    }
+    let parts = parts.max(1).min(request.agents.len());
+    let chunk_size = (request.agents.len() + parts - 1) / parts;
+
+    let mut split = Vec::new();
+    for chunk in request.agents.chunks(chunk_size) {
+        let part = NpcRequest {
+            width: request.width,
+            height: request.height,
+            grid: request.grid.clone(),
+            agents: chunk
+                .iter()
+                .map(|agent| Agent {
+                    start: agent.start,
+                    goal: agent.goal,
+                })
+                .collect(),
+        };
+        split.push(
+            serde_json::to_vec(&part)
+                .map_err(|error| format!("encode npc_ai part: {error}"))?,
+        );
+    }
+    Ok(split)
+}
+
+/// Concatenate partial `distances` arrays in submission order.
+pub fn merge_results(results: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    let mut distances = Vec::new();
+    for result in results {
+        let parsed: NpcResult = serde_json::from_slice(result)
+            .map_err(|error| format!("invalid npc_ai result: {error}"))?;
+        distances.extend(parsed.distances);
+    }
+    serde_json::to_vec(&NpcResult { distances })
+        .map_err(|error| format!("encode merged npc_ai result: {error}"))
+}
+
+/// Recompute the batch locally and compare with a server result.
+pub fn verify(payload: &[u8], result: &[u8]) -> Result<(), String> {
+    let expected: NpcResult = serde_json::from_slice(&execute(payload)?)
+        .map_err(|error| format!("invalid local npc_ai result: {error}"))?;
+    let actual: NpcResult = serde_json::from_slice(result)
+        .map_err(|error| format!("invalid remote npc_ai result: {error}"))?;
+    if expected.distances == actual.distances {
+        Ok(())
+    } else {
+        Err(format!(
+            "npc_ai verification failed: expected {:?}, got {:?}",
+            expected.distances, actual.distances
+        ))
+    }
 }
 
 fn shortest_path(
@@ -187,6 +255,42 @@ mod tests {
         .expect("execute");
         let parsed: serde_json::Value = serde_json::from_slice(&result).expect("json");
         assert_eq!(parsed["distances"][0], -1);
+    }
+
+    #[test]
+    fn split_and_merge_match_full_result() {
+        let payload = payload(
+            r#"{"width":3,"height":3,"grid":".........",
+                "agents":[{"start":[0,0],"goal":[2,2]},
+                          {"start":[0,0],"goal":[0,0]},
+                          {"start":[2,2],"goal":[0,0]}]}"#,
+        );
+        let parts = split_request(&payload, 2).expect("split");
+        assert_eq!(parts.len(), 2);
+
+        let mut results = Vec::new();
+        for part in &parts {
+            let result = execute(part).expect("execute part");
+            verify(part, &result).expect("verify part");
+            results.push(result);
+        }
+
+        let merged = merge_results(&results).expect("merge");
+        verify(&payload, &merged).expect("merged result must equal the full run");
+    }
+
+    #[test]
+    fn verify_detects_tampered_result() {
+        let payload = payload(
+            r#"{"width":3,"height":3,"grid":".........",
+                "agents":[{"start":[0,0],"goal":[2,2]}]}"#,
+        );
+        let result = execute(&payload).expect("execute");
+        let mut parsed: serde_json::Value = serde_json::from_slice(&result).expect("json");
+        parsed["distances"][0] = serde_json::json!(99);
+
+        let tampered = serde_json::to_vec(&parsed).expect("encode");
+        assert!(verify(&payload, &tampered).is_err());
     }
 
     #[test]

@@ -230,6 +230,30 @@ later `drain`. Drain discovers nodes once, then runs `--workers` concurrent work
 them. The worker identity directory must already contain `peers.json`; use `--payload-file`
 for binary or quote-sensitive payloads.
 
+## Resource admission
+
+Before executing a task the server samples the host (CPU load, RAM) and applies the
+`ResourceManager` policy. Over-limit tasks are rejected with
+`RESOURCE_EXHAUSTED (11)` and are never executed:
+
+```powershell
+.\target\release\ocn-compute.exe server --max-cpu-percent 90 --max-ram-percent 90
+```
+
+Defaults are 98 % CPU and 95 % RAM so normal use is not throttled. Battery and temperature
+are not measured on desktop hosts and stay permissive.
+
+## Distributed shards (`npc_ai`)
+
+`ocn-compute shard` splits one `npc_ai` batch into sub-batches, distributes them across the
+ranked paired nodes (round-robin), verifies every sub-result by re-running the local BFS,
+merges the distances in order, and verifies the merged result against a full local run:
+
+```powershell
+.\target\release\ocn-compute.exe shard --payload-file .\npc.json --parts 2 --identity-dir "$env:TEMP\ocn_identities"
+# OCN_SHARD_COMPLETE parts=2 nodes=2 verified_parts=2 merged_verified=true
+```
+
 ## Scenarios and recorded metrics
 
 | Scenario | Meaning |

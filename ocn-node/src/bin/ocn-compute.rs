@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use ocn_compute::npc_ai;
 use ocn_compute::queue::{QueuedTask, TaskQueue};
 use ocn_compute::server::{TaskClient, TaskServer};
 use ocn_core::identity::{get_pairing_store, init_pairing_store, save_pairing_store, NodeIdentity};
@@ -63,6 +64,8 @@ enum Command {
     Enqueue(EnqueueArgs),
     /// Drain a persistent queue by scheduling its tasks to discovered nodes.
     Drain(DrainArgs),
+    /// Split an npc_ai batch across discovered nodes and merge the verified results.
+    Shard(ShardArgs),
 }
 
 #[derive(Args, Debug)]
@@ -94,6 +97,14 @@ struct ServerArgs {
     /// How often to print the executed-task counter.
     #[arg(long, default_value_t = 10)]
     stats_interval_secs: u64,
+
+    /// Refuse tasks while host CPU load exceeds this percentage.
+    #[arg(long, default_value_t = 98)]
+    max_cpu_percent: u8,
+
+    /// Refuse tasks while host RAM usage exceeds this percentage.
+    #[arg(long, default_value_t = 95)]
+    max_ram_percent: u8,
 }
 
 #[derive(Args, Debug)]
@@ -223,6 +234,38 @@ struct DrainArgs {
     workers: usize,
 }
 
+#[derive(Args, Debug, Clone)]
+struct ShardArgs {
+    /// npc_ai payload JSON to split.
+    #[arg(long)]
+    payload_file: PathBuf,
+
+    /// Number of sub-batches to distribute.
+    #[arg(long, default_value_t = 2)]
+    parts: usize,
+
+    #[arg(long, default_value = "shard-client")]
+    node_id: String,
+
+    #[arg(long)]
+    identity_dir: Option<PathBuf>,
+
+    #[arg(long, default_value = "OCN-Shard-Client")]
+    name: String,
+
+    #[arg(long, default_value = DEFAULT_ENV_TOKEN)]
+    token_env: String,
+
+    #[arg(long)]
+    token: Option<String>,
+
+    #[arg(long, default_value_t = 10)]
+    discover_timeout_secs: u64,
+
+    #[arg(long, default_value_t = 20)]
+    connect_timeout_secs: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Scenario {
     All,
@@ -259,6 +302,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Client(args) => run_client(args).await,
         Command::Enqueue(args) => run_enqueue(args),
         Command::Drain(args) => run_drain(args).await,
+        Command::Shard(args) => run_shard(args).await,
     }
 }
 
@@ -412,7 +456,16 @@ async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
         );
     }
 
-    let server = Arc::new(TaskServer::new(args.node_id.clone()));
+    let resource_strategy = ocn_compute::ResourceStrategy {
+        min_battery_percent: 0,
+        require_charging: false,
+        max_temp_celsius: 120.0,
+        cpu_usage_limit: (args.max_cpu_percent.min(100) as f32) / 100.0,
+        ram_usage_limit: (args.max_ram_percent.min(100) as f32) / 100.0,
+    };
+    let server = Arc::new(
+        TaskServer::new(args.node_id.clone()).with_resource_strategy(resource_strategy),
+    );
     let stats_server = server.clone();
     let stats_interval = Duration::from_secs(args.stats_interval_secs.max(1));
     let stats_task = tokio::spawn(async move {
@@ -1498,6 +1551,15 @@ async fn drain_worker(
             };
             match TaskClient::new(connection).execute(&request).await {
                 Ok(result) if result.success => {
+                    if task.workload_kind == 16 {
+                        if let Err(error) = npc_ai::verify(&task.payload, &result.result) {
+                            eprintln!(
+                                "OCN_QUEUE_VERIFICATION_FAILED task_id={} node_id={} error={error}",
+                                task.task_id, candidate.node_id
+                            );
+                            continue;
+                        }
+                    }
                     println!(
                         "OCN_QUEUE_COMPLETED worker={} task_id={} node_id={} execution_ms={}",
                         worker, task.task_id, candidate.node_id, result.execution_time_ms
@@ -1541,6 +1603,93 @@ async fn drain_worker(
 
     Ok((completed, failed_attempts))
 }
+async fn run_shard(args: ShardArgs) -> anyhow::Result<()> {
+    let payload = std::fs::read(&args.payload_file)
+        .with_context(|| format!("read payload file {}", args.payload_file.display()))?;
+    let parts = npc_ai::split_request(&payload, args.parts).map_err(anyhow::Error::msg)?;
+    let token = resolve_token(&args.token_env, args.token.as_deref())?;
+    let identity_dir = args
+        .identity_dir
+        .clone()
+        .unwrap_or_else(default_identity_dir);
+    let identity = NodeIdentity::load_or_generate(&args.node_id, &identity_dir)
+        .context("load or generate shard client identity")?;
+    let pairing_file = identity_dir.join("peers.json");
+    init_pairing_store(&pairing_file).context("load pairing store")?;
+
+    let candidates = rank_candidates_with_history(
+        discover_paired_peers(Duration::from_secs(args.discover_timeout_secs.max(1))).await?,
+        &identity_dir,
+    );
+    if candidates.is_empty() {
+        anyhow::bail!("no paired compute node advertised within the discovery timeout");
+    }
+
+    let mut results = Vec::with_capacity(parts.len());
+    let mut nodes = std::collections::BTreeSet::new();
+    let mut verified = 0usize;
+
+    for (index, part) in parts.iter().enumerate() {
+        let candidate = &candidates[index % candidates.len()];
+        let transport = QuicTransport::new(
+            identity.clone(),
+            Some(candidate.fingerprint.clone()),
+            token.clone(),
+            args.name.clone(),
+            platform_id(),
+            0,
+            vec![],
+        );
+        let handle = tokio::time::timeout(
+            Duration::from_secs(args.connect_timeout_secs.max(1)),
+            transport.connect(&candidate.addr.to_string()),
+        )
+        .await
+        .context("timed out connecting to shard node")?
+        .with_context(|| format!("connect to shard node {}", candidate.node_id))?;
+        let connection = handle
+            .as_quic()
+            .ok_or_else(|| anyhow::anyhow!("transport did not return a QUIC connection"))?;
+
+        let request = TaskRequestFrame::new_with_kind(
+            format!("shard-{index}-{}", now_ms()),
+            part.clone(),
+            15_000,
+            16,
+        );
+        let result = TaskClient::new(connection)
+            .execute(&request)
+            .await
+            .with_context(|| format!("execute shard {index} on {}", candidate.node_id))?;
+        if !result.success {
+            anyhow::bail!(
+                "shard {index} failed on {}: {:?}",
+                candidate.node_id,
+                result.error_msg
+            );
+        }
+
+        npc_ai::verify(part, &result.result)
+            .map_err(|error| anyhow::anyhow!("shard {index}: {error}"))?;
+        verified += 1;
+        nodes.insert(candidate.node_id.clone());
+        results.push(result.result);
+    }
+
+    let merged = npc_ai::merge_results(&results).map_err(anyhow::Error::msg)?;
+    npc_ai::verify(&payload, &merged)
+        .map_err(|error| anyhow::anyhow!("merged result: {error}"))?;
+
+    println!(
+        "OCN_SHARD_COMPLETE parts={} nodes={} verified_parts={} merged_verified=true",
+        parts.len(),
+        nodes.len(),
+        verified
+    );
+    println!("OCN_SHARD_RESULT {}", String::from_utf8_lossy(&merged));
+    Ok(())
+}
+
 fn owned_connection(connection: &QuicConnection) -> QuicConnection {
     QuicConnection {
         connection: connection.connection.clone(),
