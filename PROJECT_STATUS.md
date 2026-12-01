@@ -504,6 +504,32 @@ without injecting a slow executor.
 
 ## 8. Change log
 
+### 2026-12-01 — final packaging and release
+
+- Built release artifacts: Windows portable + setup zips, Android APK, Linux x86_64
+  tarball with `install.sh`; `dist/SHA256SUMS.txt` records all hashes.
+- Removed stale duplicate AI scripts (`adapter.py`, `model_loader.py`, `rust_adapter.rs`,
+  `test_inference.py`) and the untracked `ai/temp` cache; `runtime_service.py` is the only
+  adapter and loads the original weights, verified against the model manifest SHA-256.
+- Game SDK demo at game scale: 200 agents, local 4 ms, remote 77 ms (loopback).
+- Honest limitation: no in-game (Genshin/HoYoPlay) hook exists; the SDK is library-level.
+
+### 2026-12-01 — real TTM, GPU probe, relay, Game SDK, installer
+
+- **Mind**: `runtime_service.py` now runs a real TinyTimeMixer forward pass through
+  `granite-tsfm` (config + `model/model.safetensors`, 512 → 96 points). Verified 12.6 ms
+  per prediction and the previously ignored Rust integration test now passes locally.
+- **GPU**: `probe` detects the RTX 4050 (6141 MiB) via `nvidia-smi`; heartbeats add a `gpu`
+  capability; the TTM runtime selects `cuda` when the PyTorch build supports it (installed
+  torch is CPU-only, so compute remains on CPU).
+- **Relay**: `ocn-compute relay --listen --target` forwards QUIC datagrams per client;
+  verified 89 ms round trip. Fixed a crash on ICMP port-unreachable.
+- **Game SDK**: `GameSdk` with deadline, verification and mandatory local fallback;
+  `game` demo verified local, remote (49 ms) and connect-timeout fallback.
+- **Installer/signing**: `package.ps1` emits portable and setup zips; `install.ps1` /
+  `uninstall.ps1` tested (exe + docs copied, PATH/uninstall entries); `sign.ps1` wires
+  signtool. No MSI and no certificate, so binaries remain unsigned.
+
 ### 2026-12-01 — part failover, audit sampling and bench matrix
 
 - `shard`: a failed part now retries the next candidate (`OCN_SHARD_RETRY`) instead of
@@ -856,10 +882,16 @@ at the user's request.
 5. **Non-deterministic verification** — `audit --samples N --quorum F` repeats the payload
    per node, reports per-node distinct results, majority votes and quorum. Verified 2 nodes
    × 3 samples: 6/6 equal. Weighted/Byzantine consensus is still open.
-6. **OCN Mind integration** — `ocn-mind` is not wired into node selection; its Granite TTM
-   provider is still a simulated predictor, not a real forward pass.
-7. **GPU runtime** — no GPU probe or backend; `gpu_present` is always `null`.
-8. **P2P / relay** — LAN multicast only; no NAT traversal or relay.
+6. **OCN Mind integration** — `GraniteTTMProvider` now runs the real TTM-R2 forward pass
+   through `granite-tsfm` (512-point context → 96-point forecast, `prediction_outputs`),
+   verified end to end (12.1 ms inference). `ocn-mind` is still not wired into node
+   selection/scoring.
+7. **GPU runtime** — `probe` detects the GPU through `nvidia-smi` (RTX 4050, 6141 MiB) and
+   nodes advertise a `gpu` capability; the TTM runtime selects CUDA when the PyTorch build
+   has it. There is still no CUDA compute backend (installed torch is CPU-only).
+8. **P2P / relay** — `ocn-compute relay --listen ... --target ...` forwards QUIC datagrams
+   per client endpoint; verified through the relay (89 ms round trip). No DHT, NAT
+   hole-punching or automatic relay discovery.
 9. **Two-Windows real-device acceptance** — two independent Windows processes on one host
    pass 20/20 submissions and discover each other via fabric; a second physical PC is still
    missing.
@@ -869,12 +901,12 @@ at the user's request.
 11. **Benchmark matrix** — `bench` now emits one row per payload × node
     (`OCN_BENCH_ROW`/`OCN_BENCH_MATRIX`); measured 2 payloads × 2 nodes on loopback.
     Split/merge overhead and multi-hop topologies are not measured yet.
-12. **Formal packaging** — only the portable zip exists; no MSI/installer, code signing or
-    automatic updates.
-13. **Game Compute SDK** — distributed game workloads (NPC AI offload first), adapter
-    contract and mandatory local fallback. Depends on a stable scheduler/DAG and a real
-    long-running workload; not started. The existing `npc_ai` workload is the first
-    building block, not a game integration.
+12. **Formal packaging** — `scripts/package.ps1` now emits a portable zip and a setup zip
+    with `install.ps1`/`uninstall.ps1` (per-user install, PATH, uninstall entry) and
+    `sign.ps1` (signtool). No MSI (no WiX/Inno) and no certificate, so binaries are unsigned.
+13. **Game Compute SDK** — `GameSdk`/`RemoteNpcPlanner` in `ocn-compute/src/game.rs`:
+    deadline, result verification and mandatory local fallback; `game` demo verified for
+    local, remote and connect-timeout fallback. Game engines still need their own adapter.
 14. **Linux node build** — the WSL Ubuntu build is verified and participates in the matrix;
     a native Linux distribution/package and service unit are still missing.
 15. **Linux ↔ Android validation** — verified through WSL (mirrored networking).

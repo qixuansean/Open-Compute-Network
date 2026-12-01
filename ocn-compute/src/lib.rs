@@ -7,6 +7,7 @@ pub mod deduplication;
 pub mod npc_ai;
 pub mod queue;
 pub mod checkpoint;
+pub mod game;
 pub mod workload;
 pub mod server;
 #[cfg(feature = "android-jni")]
@@ -20,5 +21,6 @@ pub use dispatcher::*;
 pub use deduplication::*;
 pub use queue::*;
 pub use checkpoint::*;
+pub use game::*;
 pub use workload::*;
 pub use server::*;

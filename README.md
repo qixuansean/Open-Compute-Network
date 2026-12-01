@@ -327,6 +327,73 @@ and `--quorum 0.66` marks whether the majority reaches the requested fraction. T
 Fabric seeds (`fabric_seeds.json`) persist explicit `--fabric-peer` entries and learned
 peers, so a restarted node re-announces itself without repeating the seed flags.
 
+## Host capabilities (GPU)
+
+```powershell
+.\target\release\ocn-compute.exe probe
+# OCN_RESOURCES {"cpu_cores":12,...,"gpu_present":true,"gpu_name":"NVIDIA GeForce RTX 4050 Laptop GPU","gpu_memory_mb":6141}
+```
+
+`probe` is advisory: it calls `nvidia-smi` when present. Nodes with a GPU advertise a
+`gpu` capability in fabric heartbeats. There is no CUDA compute backend yet; the TTM
+runtime uses `cuda` only when the installed PyTorch build supports it.
+
+## Relay (NAT)
+
+```powershell
+ocn-compute.exe relay --listen 0.0.0.0:9500 --target 10.0.0.5:9100
+```
+
+The relay forwards QUIC datagrams per client endpoint, so a node behind NAT can be reached
+through a public host. It is a forwarding aid, not auto-discovery or a full P2P stack.
+
+## Game SDK
+
+`ocn-compute` exposes `GameSdk` (in `ocn-compute/src/game.rs`): try a `RemoteNpcPlanner`
+inside a deadline, verify the result, and fall back to local execution on timeout, error or
+failed verification.
+
+```powershell
+ocn-compute.exe game --payload-file .\npc.json --peer "node@10.0.0.5:9100@<fp>" --timeout-ms 250
+# OCN_GAME_PLAN source=Remote elapsed_ms=49 result_bytes=23 fallback=-
+# OCN_GAME_PLAN source=Local  elapsed_ms=0  result_bytes=23 fallback=connect deadline exceeded
+```
+
+## Installer and signing
+
+`scripts/package.ps1` produces:
+
+- `dist\ocn-compute-<stamp>-win-x64.zip` — portable;
+- `dist\ocn-compute-<stamp>-win-x64-setup.zip` — `install.ps1` / `uninstall.ps1` / `sign.ps1`
+  plus the binary.
+
+```powershell
+.\install.ps1            # copies to %LOCALAPPDATA%\OCN\bin, adds user PATH, writes uninstall entry
+.\uninstall.ps1
+.\sign.ps1 -Path .\ocn-compute.exe -Thumbprint <sha1>   # or -Pfx cert.pfx -Password ...
+```
+
+No MSI is produced: WiX/Inno are not installed in this environment. Signing is wired to
+`signtool` but no code-signing certificate is available, so released binaries are unsigned.
+
+## Release artifacts
+
+| File | Platform | Contents |
+|---|---|---|
+| `ocn-compute-<stamp>-win-x64.zip` | Windows | portable CLI, README, LICENSE, QUICKSTART |
+| `ocn-compute-<stamp>-win-x64-setup.zip` | Windows | CLI + `install.ps1` / `uninstall.ps1` / `sign.ps1` |
+| `ocn-compute-android-arm64.apk` | Android | foreground-service node (server role) |
+| `ocn-compute-linux-x86_64.tar.gz` | Linux x86_64 | CLI + `install.sh` |
+| `SHA256SUMS.txt` | all | SHA-256 of every artifact |
+
+## Game integration status
+
+`GameSdk` is a library contract (deadline, verification, mandatory local fallback) and the
+`game` command demonstrates it with a game-scale NPC payload (200 agents: local 4 ms,
+remote 77 ms over loopback). It is **not** injected into Genshin Impact or HoYoPlay; that
+requires an engine-side adapter/mod, which this repository does not ship. In-game
+validation is therefore not claimed.
+
 ## Scenarios and recorded metrics
 
 | Scenario | Meaning |

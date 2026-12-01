@@ -110,7 +110,42 @@ pub struct ResourceSnapshot {
     pub memory_total_mb: u64,
     pub memory_available_mb: u64,
     pub gpu_present: Option<bool>,
+    #[serde(default)]
+    pub gpu_name: Option<String>,
+    #[serde(default)]
+    pub gpu_memory_mb: Option<u64>,
     pub captured_unix_ms: u64,
+}
+
+/// Best-effort GPU probe through the vendor CLI (no CUDA dependency in the core crate).
+pub fn gpu_info() -> Option<(String, u64)> {
+    let output = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=name,memory.total", "--format=csv,noheader"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let first = text.lines().next()?.trim();
+    let mut parts = first.splitn(2, ',');
+    let name = parts.next()?.trim().to_string();
+    let memory = parts
+        .next()
+        .map(|value| {
+            value
+                .chars()
+                .filter(|character| character.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u64>()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    if name.is_empty() {
+        None
+    } else {
+        Some((name, memory))
+    }
 }
 
 impl ResourceSnapshot {
@@ -121,12 +156,15 @@ impl ResourceSnapshot {
             .map(|threads| threads.get().min(u16::MAX as usize) as u16)
             .unwrap_or(1);
         let (memory_total_mb, memory_available_mb) = memory_mb().unwrap_or((0, 0));
+        let gpu = gpu_info();
         Self {
             cpu_cores,
             cpu_load_pct: cpu_load_pct(),
             memory_total_mb,
             memory_available_mb,
-            gpu_present: None,
+            gpu_present: gpu.as_ref().map(|_| true),
+            gpu_name: gpu.as_ref().map(|(name, _)| name.clone()),
+            gpu_memory_mb: gpu.as_ref().map(|(_, memory)| *memory),
             captured_unix_ms: unix_ms(),
         }
     }
@@ -441,6 +479,8 @@ mod tests {
                 memory_total_mb: 16_384,
                 memory_available_mb: 8_192,
                 gpu_present: Some(true),
+                gpu_name: Some("test-gpu".into()),
+                gpu_memory_mb: Some(8192),
                 captured_unix_ms: seen_ms,
             },
             last_seen_unix_ms: seen_ms,
@@ -527,6 +567,8 @@ mod tests {
                 memory_total_mb: 8_192,
                 memory_available_mb: 4_096,
                 gpu_present: None,
+                gpu_name: None,
+                gpu_memory_mb: None,
                 captured_unix_ms: 42,
             },
             sent_unix_ms: 43,

@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ocn_compute::npc_ai;
 use ocn_compute::checkpoint::TaskCheckpoint;
+use ocn_compute::{GameSdk, RemoteNpcPlanner};
 use ocn_compute::queue::{QueuedTask, TaskQueue};
 use ocn_compute::server::{TaskClient, TaskServer};
 use ocn_core::identity::{get_pairing_store, init_pairing_store, save_pairing_store, NodeIdentity};
@@ -74,6 +75,56 @@ enum Command {
     Bench(BenchArgs),
     /// Run the same task on several nodes and report whether their results agree.
     Audit(AuditArgs),
+    /// Print this host's resource snapshot (CPU, memory, GPU).
+    Probe,
+    /// UDP relay: forwards QUIC datagrams to a node behind NAT.
+    Relay(RelayArgs),
+    /// Game SDK demo: offload NPC planning, fall back to local execution.
+    Game(GameArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+struct GameArgs {
+    /// npc_ai payload JSON.
+    #[arg(long)]
+    payload_file: PathBuf,
+
+    /// Optional node as NODE_ID@ADDR@FINGERPRINT; without it the SDK runs locally.
+    #[arg(long = "peer", value_name = "NODE@ADDR@FINGERPRINT")]
+    peers: Vec<String>,
+
+    /// Remote deadline in milliseconds before falling back to local execution.
+    #[arg(long, default_value_t = 250)]
+    timeout_ms: u64,
+
+    #[arg(long)]
+    identity_dir: Option<PathBuf>,
+
+    #[arg(long, default_value = "game-client")]
+    node_id: String,
+
+    #[arg(long, default_value = "OCN-Game")]
+    name: String,
+
+    #[arg(long, default_value = DEFAULT_ENV_TOKEN)]
+    token_env: String,
+
+    #[arg(long)]
+    token: Option<String>,
+
+    #[arg(long, default_value_t = 5)]
+    connect_timeout_secs: u64,
+}
+
+#[derive(Args, Debug, Clone)]
+struct RelayArgs {
+    /// Local address to listen on, for example 0.0.0.0:9500.
+    #[arg(long)]
+    listen: String,
+
+    /// Node address to forward datagrams to, for example 10.0.0.5:9100.
+    #[arg(long)]
+    target: String,
 }
 
 #[derive(Args, Debug)]
@@ -485,6 +536,13 @@ async fn main() -> anyhow::Result<()> {
         Command::Shard(args) => run_shard(args).await,
         Command::Bench(args) => run_bench(args).await,
         Command::Audit(args) => run_audit(args).await,
+        Command::Probe => {
+            let resources = ResourceSnapshot::collect();
+            println!("OCN_RESOURCES {}", serde_json::to_string(&resources)?);
+            Ok(())
+        }
+        Command::Relay(args) => run_relay(args).await,
+        Command::Game(args) => run_game(args).await,
     }
 }
 
@@ -540,14 +598,19 @@ async fn run_fabric(
 
         match event {
             Event::Tick => {
+                let resources = ResourceSnapshot::collect();
+                let mut capabilities = vec![
+                    "workload:batch_hash".to_string(),
+                    "workload:npc_ai".to_string(),
+                ];
+                if resources.gpu_present == Some(true) {
+                    capabilities.push("gpu".to_string());
+                }
                 let heartbeat = FabricHeartbeat {
                     node_id: node_id.clone(),
                     fingerprint: fingerprint.clone(),
-                    capabilities: vec![
-                        "workload:batch_hash".to_string(),
-                        "workload:npc_ai".to_string(),
-                    ],
-                    resources: ResourceSnapshot::collect(),
+                    capabilities,
+                    resources,
                     listen_port,
                     listen_addr: listen_addr.clone(),
                     sent_unix_ms: now_ms(),
@@ -2655,6 +2718,192 @@ async fn run_bench(args: BenchArgs) -> anyhow::Result<()> {
         iterations
     );
     Ok(())
+}
+
+struct QuicNpcPlanner {
+    connection: QuicConnection,
+}
+
+#[async_trait::async_trait]
+impl RemoteNpcPlanner for QuicNpcPlanner {
+    async fn plan(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let request = TaskRequestFrame::new_with_kind(
+            format!("game-{}", now_ms()),
+            payload.to_vec(),
+            10_000,
+            16,
+        );
+        let result = TaskClient::new(&self.connection)
+            .execute(&request)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !result.success {
+            return Err(format!("node rejected task: {:?}", result.error_msg));
+        }
+        Ok(result.result)
+    }
+}
+
+async fn run_game(args: GameArgs) -> anyhow::Result<()> {
+    let payload = std::fs::read(&args.payload_file)
+        .with_context(|| format!("read payload file {}", args.payload_file.display()))?;
+    npc_ai::execute(&payload).map_err(anyhow::Error::msg)?;
+
+    let sdk = GameSdk::new(Duration::from_millis(args.timeout_ms.max(1)));
+    let plan = if args.peers.is_empty() {
+        sdk.plan(&payload, None).await
+    } else {
+        let token = resolve_token(&args.token_env, args.token.as_deref())?;
+        let identity_dir = args
+            .identity_dir
+            .clone()
+            .unwrap_or_else(default_identity_dir);
+        let identity = NodeIdentity::load_or_generate(&args.node_id, &identity_dir)
+            .context("load or generate game identity")?;
+        let pairing_file = identity_dir.join("peers.json");
+        init_pairing_store(&pairing_file).context("load pairing store")?;
+
+        let peer = &args.peers[0];
+        let mut parts = peer.split('@');
+        let (Some(node_id), Some(addr), Some(fingerprint)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            anyhow::bail!("invalid --peer '{peer}', expected NODE_ID@ADDR@FINGERPRINT");
+        };
+        validate_fingerprint(fingerprint)?;
+        {
+            let mut store = get_pairing_store()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store.add(node_id, fingerprint);
+        }
+        save_pairing_store(&pairing_file).context("save pairing store")?;
+
+        let transport = QuicTransport::new(
+            identity.clone(),
+            Some(fingerprint.to_string()),
+            token,
+            args.name.clone(),
+            platform_id(),
+            0,
+            vec![],
+        );
+        let remote = tokio::time::timeout(
+            sdk.timeout,
+            transport.connect(addr),
+        )
+        .await;
+        let remote = match remote {
+            Ok(Ok(remote)) => remote,
+            Ok(Err(error)) => {
+                let plan = sdk.local_only(&payload, &format!("connect failed: {error}"));
+                println!(
+                    "OCN_GAME_PLAN source={:?} elapsed_ms={} result_bytes={} fallback={}",
+                    plan.source,
+                    plan.elapsed_ms,
+                    plan.result.len(),
+                    plan.fallback_reason.as_deref().unwrap_or("-")
+                );
+                return Ok(());
+            }
+            Err(_) => {
+                let plan = sdk.local_only(&payload, "connect deadline exceeded");
+                println!(
+                    "OCN_GAME_PLAN source={:?} elapsed_ms={} result_bytes={} fallback={}",
+                    plan.source,
+                    plan.elapsed_ms,
+                    plan.result.len(),
+                    plan.fallback_reason.as_deref().unwrap_or("-")
+                );
+                return Ok(());
+            }
+        };
+        let connection = remote
+            .as_quic()
+            .ok_or_else(|| anyhow::anyhow!("transport did not return a QUIC connection"))?;
+        let planner = QuicNpcPlanner {
+            connection: owned_connection(connection),
+        };
+        sdk.plan(&payload, Some(&planner)).await
+    };
+
+    println!(
+        "OCN_GAME_PLAN source={:?} elapsed_ms={} result_bytes={} fallback={}",
+        plan.source,
+        plan.elapsed_ms,
+        plan.result.len(),
+        plan.fallback_reason.as_deref().unwrap_or("-")
+    );
+    Ok(())
+}
+
+async fn run_relay(args: RelayArgs) -> anyhow::Result<()> {
+    let listen: SocketAddr = args
+        .listen
+        .parse()
+        .with_context(|| format!("invalid --listen address '{}'", args.listen))?;
+    let target: SocketAddr = args
+        .target
+        .parse()
+        .with_context(|| format!("invalid --target address '{}'", args.target))?;
+
+    let socket = std::sync::Arc::new(
+        tokio::net::UdpSocket::bind(listen)
+            .await
+            .with_context(|| format!("bind relay on {listen}"))?,
+    );
+    println!("OCN_RELAY_READY listen={listen} target={target}");
+
+    let mut upstreams: std::collections::HashMap<SocketAddr, std::sync::Arc<tokio::net::UdpSocket>> =
+        std::collections::HashMap::new();
+    let mut buffer = vec![0u8; 65_535];
+
+    loop {
+        let (length, client) = match socket.recv_from(&mut buffer).await {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("OCN_RELAY_RECV_ERROR {error}");
+                continue;
+            }
+        };
+        if length == 0 {
+            continue;
+        }
+        let upstream = if let Some(upstream) = upstreams.get(&client) {
+            upstream.clone()
+        } else {
+            let upstream = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+                Ok(socket) => std::sync::Arc::new(socket),
+                Err(error) => {
+                    eprintln!("OCN_RELAY_BIND_ERROR {error}");
+                    continue;
+                }
+            };
+            if let Err(error) = upstream.connect(target).await {
+                eprintln!("OCN_RELAY_CONNECT_ERROR {error}");
+                continue;
+            }
+            upstreams.insert(client, upstream.clone());
+
+            let reply_socket = socket.clone();
+            let reply_upstream = upstream.clone();
+            tokio::spawn(async move {
+                let mut reply = vec![0u8; 65_535];
+                loop {
+                    match reply_upstream.recv(&mut reply).await {
+                        Ok(size) => {
+                            let _ = reply_socket.send_to(&reply[..size], client).await;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            upstream
+        };
+        if let Err(error) = upstream.send(&buffer[..length]).await {
+            eprintln!("OCN_RELAY_SEND_ERROR {error}");
+        }
+    }
 }
 
 fn median(samples: &mut [f64]) -> f64 {
