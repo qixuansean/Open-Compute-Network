@@ -1,4 +1,4 @@
-﻿//! Compute fabric: node records, resource snapshots and the local node registry.
+//! Compute fabric: node records, resource snapshots and the local node registry.
 //!
 //! This is the data substrate for scheduling and negotiation. Transport (heartbeat
 //! exchange) is wired separately; the registry only records what it is told and never
@@ -65,11 +65,21 @@ pub async fn open_fabric_socket(port: u16) -> anyhow::Result<UdpSocket> {
 
 /// Broadcast one heartbeat to the fabric group.
 pub async fn send_heartbeat(socket: &UdpSocket, heartbeat: &FabricHeartbeat) -> anyhow::Result<()> {
+    send_heartbeat_to(socket, heartbeat, (FABRIC_GROUP, FABRIC_PORT).into()).await
+}
+
+/// Send one heartbeat to an explicit peer. Used when multicast is one-way or blocked
+/// (for example across a USB-tethered link).
+pub async fn send_heartbeat_to(
+    socket: &UdpSocket,
+    heartbeat: &FabricHeartbeat,
+    target: SocketAddr,
+) -> anyhow::Result<()> {
     let payload = serde_json::to_vec(heartbeat)?;
     if payload.len() > 8192 {
         anyhow::bail!("fabric heartbeat is {} bytes, exceeding 8 KiB", payload.len());
     }
-    socket.send_to(&payload, (FABRIC_GROUP, FABRIC_PORT)).await?;
+    socket.send_to(&payload, target).await?;
     Ok(())
 }
 

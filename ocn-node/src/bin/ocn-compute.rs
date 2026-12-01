@@ -31,9 +31,9 @@ use ocn_core::identity::{get_pairing_store, init_pairing_store, save_pairing_sto
 use ocn_core::task_wire::{error_code, read_task_frame};
 use ocn_core::{
     open_fabric_socket, peer_score, peer_score_with, platform_id, recv_heartbeat,
-    recv_heartbeat_from, send_heartbeat, ConnectionState, FabricHeartbeat, NodeRecord,
-    NodeRegistry, NodeStatus, QuicConnection, QuicTransport, ResourceSnapshot, TaskRequestFrame,
-    TaskResultFrame, Transport, FABRIC_GROUP, FABRIC_PORT,
+    recv_heartbeat_from, send_heartbeat, send_heartbeat_to, ConnectionState, FabricHeartbeat,
+    NodeRecord, NodeRegistry, NodeStatus, QuicConnection, QuicTransport, ResourceSnapshot,
+    TaskRequestFrame, TaskResultFrame, Transport, FABRIC_GROUP, FABRIC_PORT,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -64,6 +64,8 @@ enum Command {
     Enqueue(EnqueueArgs),
     /// Drain a persistent queue by scheduling its tasks to discovered nodes.
     Drain(DrainArgs),
+    /// Long-running coordinator: keeps draining the queue as nodes appear and disappear.
+    Coordinator(CoordinatorArgs),
     /// Split an npc_ai batch across discovered nodes and merge the verified results.
     Shard(ShardArgs),
 }
@@ -105,6 +107,10 @@ struct ServerArgs {
     /// Refuse tasks while host RAM usage exceeds this percentage.
     #[arg(long, default_value_t = 95)]
     max_ram_percent: u8,
+
+    /// Extra peer address (ip:53530) for heartbeats when multicast is blocked.
+    #[arg(long = "fabric-peer")]
+    fabric_peers: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -235,6 +241,60 @@ struct DrainArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+struct CoordinatorArgs {
+    #[arg(long)]
+    queue: PathBuf,
+
+    #[arg(long, default_value = "coordinator")]
+    node_id: String,
+
+    #[arg(long)]
+    identity_dir: Option<PathBuf>,
+
+    #[arg(long, default_value = "OCN-Coordinator")]
+    name: String,
+
+    #[arg(long, default_value = DEFAULT_ENV_TOKEN)]
+    token_env: String,
+
+    #[arg(long)]
+    token: Option<String>,
+
+    #[arg(long, default_value_t = 10)]
+    discover_timeout_secs: u64,
+
+    #[arg(long, default_value_t = 60)]
+    lease_secs: u64,
+
+    #[arg(long, default_value_t = 20)]
+    connect_timeout_secs: u64,
+
+    #[arg(long, default_value_t = 1)]
+    workers: usize,
+
+    /// Seconds between scheduling cycles.
+    #[arg(long, default_value_t = 5)]
+    interval_secs: u64,
+}
+
+impl CoordinatorArgs {
+    fn as_drain_args(&self) -> DrainArgs {
+        DrainArgs {
+            queue: self.queue.clone(),
+            node_id: self.node_id.clone(),
+            identity_dir: self.identity_dir.clone(),
+            name: self.name.clone(),
+            token_env: self.token_env.clone(),
+            token: self.token.clone(),
+            discover_timeout_secs: self.discover_timeout_secs,
+            lease_secs: self.lease_secs,
+            connect_timeout_secs: self.connect_timeout_secs,
+            workers: self.workers,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone)]
 struct ShardArgs {
     /// npc_ai payload JSON to split.
     #[arg(long)]
@@ -264,6 +324,10 @@ struct ShardArgs {
 
     #[arg(long, default_value_t = 20)]
     connect_timeout_secs: u64,
+
+    /// Resume from / save completed shard results here.
+    #[arg(long)]
+    checkpoint: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -302,6 +366,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Client(args) => run_client(args).await,
         Command::Enqueue(args) => run_enqueue(args),
         Command::Drain(args) => run_drain(args).await,
+        Command::Coordinator(args) => run_coordinator(args).await,
         Command::Shard(args) => run_shard(args).await,
     }
 }
@@ -312,6 +377,7 @@ async fn run_fabric(
     identity_dir: PathBuf,
     listen_port: u16,
     listen_addr: String,
+    peers: Vec<SocketAddr>,
 ) -> anyhow::Result<()> {
     let socket = open_fabric_socket(FABRIC_PORT)
         .await
@@ -354,6 +420,9 @@ async fn run_fabric(
                     sent_unix_ms: now_ms(),
                 };
                 let _ = send_heartbeat(&socket, &heartbeat).await;
+                for peer in &peers {
+                    let _ = send_heartbeat_to(&socket, &heartbeat, *peer).await;
+                }
                 let offline =
                     registry.mark_offline(heartbeat.sent_unix_ms, Duration::from_secs(15));
                 if !offline.is_empty() {
@@ -431,15 +500,30 @@ async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("start QUIC server on {}", args.listen))?;
 
+    let fabric_peers: Vec<SocketAddr> = args
+        .fabric_peers
+        .iter()
+        .map(|peer| {
+            peer.parse::<SocketAddr>()
+                .with_context(|| format!("invalid --fabric-peer address '{peer}'"))
+        })
+        .collect::<anyhow::Result<_>>()?;
+
     let fabric_node_id = args.node_id.clone();
     let fabric_fingerprint = identity.fingerprint.clone();
     let fabric_dir = identity_dir.clone();
     let fabric_port = socket.port();
     let fabric_addr = socket.to_string();
     tokio::spawn(async move {
-        if let Err(error) =
-            run_fabric(fabric_node_id, fabric_fingerprint, fabric_dir, fabric_port, fabric_addr)
-                .await
+        if let Err(error) = run_fabric(
+            fabric_node_id,
+            fabric_fingerprint,
+            fabric_dir,
+            fabric_port,
+            fabric_addr,
+            fabric_peers,
+        )
+        .await
         {
             eprintln!("OCN_FABRIC_DISABLED {error:#}");
         }
@@ -1603,6 +1687,102 @@ async fn drain_worker(
 
     Ok((completed, failed_attempts))
 }
+async fn run_coordinator(args: CoordinatorArgs) -> anyhow::Result<()> {
+    let token = resolve_token(&args.token_env, args.token.as_deref())?;
+    let identity_dir = args
+        .identity_dir
+        .clone()
+        .unwrap_or_else(default_identity_dir);
+    let identity = NodeIdentity::load_or_generate(&args.node_id, &identity_dir)
+        .context("load or generate coordinator identity")?;
+    let pairing_file = identity_dir.join("peers.json");
+    init_pairing_store(&pairing_file).context("load pairing store")?;
+
+    println!(
+        "OCN_COORDINATOR_READY queue={} node_id={} interval_secs={}",
+        args.queue.display(),
+        args.node_id,
+        args.interval_secs.max(1)
+    );
+
+    let mut ticker = tokio::time::interval(Duration::from_secs(args.interval_secs.max(1)));
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("OCN_COORDINATOR_STOPPING");
+                break;
+            }
+            _ = ticker.tick() => {
+                let candidates = discover_paired_peers(
+                    Duration::from_secs(args.discover_timeout_secs.max(1)),
+                )
+                .await?;
+                if candidates.is_empty() {
+                    eprintln!("OCN_COORDINATOR_NO_NODES");
+                    continue;
+                }
+
+                let ranked = std::sync::Arc::new(rank_candidates_with_history(
+                    candidates,
+                    &identity_dir,
+                ));
+                let queue = std::sync::Arc::new(tokio::sync::Mutex::new(
+                    TaskQueue::load(&args.queue).context("load task queue")?,
+                ));
+
+                let mut handles = Vec::new();
+                for index in 0..args.workers.max(1) {
+                    handles.push(tokio::spawn(drain_worker(
+                        index,
+                        args.as_drain_args(),
+                        identity.clone(),
+                        token.clone(),
+                        queue.clone(),
+                        ranked.clone(),
+                    )));
+                }
+
+                let mut completed = 0u32;
+                let mut failed_attempts = 0u32;
+                for handle in handles {
+                    let (worker_completed, worker_failed) =
+                        handle.await.context("coordinator worker panicked")??;
+                    completed += worker_completed;
+                    failed_attempts += worker_failed;
+                }
+
+                let queue = queue.lock().await;
+                println!(
+                    "OCN_COORDINATOR_CYCLE completed={} failed_attempts={} pending={}",
+                    completed,
+                    failed_attempts,
+                    queue.pending_count()
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ShardCheckpoint {
+    results: std::collections::BTreeMap<usize, Vec<u8>>,
+}
+
+fn save_shard_checkpoint(
+    path: &std::path::Path,
+    checkpoint: &ShardCheckpoint,
+) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(checkpoint)?)?;
+    Ok(())
+}
+
 async fn run_shard(args: ShardArgs) -> anyhow::Result<()> {
     let payload = std::fs::read(&args.payload_file)
         .with_context(|| format!("read payload file {}", args.payload_file.display()))?;
@@ -1628,8 +1808,30 @@ async fn run_shard(args: ShardArgs) -> anyhow::Result<()> {
     let mut results = Vec::with_capacity(parts.len());
     let mut nodes = std::collections::BTreeSet::new();
     let mut verified = 0usize;
+    let mut skipped = 0usize;
+    let mut checkpoint = match &args.checkpoint {
+        Some(path) if path.exists() => {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("read checkpoint {}", path.display()))?;
+            if bytes.is_empty() {
+                ShardCheckpoint::default()
+            } else {
+                serde_json::from_slice(&bytes)
+                    .with_context(|| format!("parse checkpoint {}", path.display()))?
+            }
+        }
+        _ => ShardCheckpoint::default(),
+    };
 
     for (index, part) in parts.iter().enumerate() {
+        if let Some(cached) = checkpoint.results.get(&index).cloned() {
+            npc_ai::verify(part, &cached)
+                .map_err(|error| anyhow::anyhow!("cached shard {index}: {error}"))?;
+            results.push(cached);
+            skipped += 1;
+            continue;
+        }
+
         let candidate = &candidates[index % candidates.len()];
         let transport = QuicTransport::new(
             identity.clone(),
@@ -1673,6 +1875,10 @@ async fn run_shard(args: ShardArgs) -> anyhow::Result<()> {
             .map_err(|error| anyhow::anyhow!("shard {index}: {error}"))?;
         verified += 1;
         nodes.insert(candidate.node_id.clone());
+        checkpoint.results.insert(index, result.result.clone());
+        if let Some(path) = &args.checkpoint {
+            save_shard_checkpoint(path, &checkpoint)?;
+        }
         results.push(result.result);
     }
 
@@ -1681,10 +1887,11 @@ async fn run_shard(args: ShardArgs) -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!("merged result: {error}"))?;
 
     println!(
-        "OCN_SHARD_COMPLETE parts={} nodes={} verified_parts={} merged_verified=true",
+        "OCN_SHARD_COMPLETE parts={} nodes={} verified_parts={} skipped_parts={} merged_verified=true",
         parts.len(),
         nodes.len(),
-        verified
+        verified,
+        skipped
     );
     println!("OCN_SHARD_RESULT {}", String::from_utf8_lossy(&merged));
     Ok(())

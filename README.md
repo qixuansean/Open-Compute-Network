@@ -215,6 +215,13 @@ The persisted registry also keeps an EWMA of each peer's CPU load (alpha 0.3). W
 `registry.json` exists next to the identity, ranking uses that estimate instead of a single
 heartbeat snapshot; without history it falls back to the latest sample.
 
+When multicast is blocked or one-way (for example across a USB-tethered link), name extra
+targets explicitly; the server sends every heartbeat to them as well:
+
+```powershell
+.\target\release\ocn-compute.exe server --fabric-peer 10.130.231.66:53530 ...
+```
+
 ## Task queue
 
 `ocn-compute enqueue` appends a task to a persistent JSON queue; `ocn-compute drain` leases
@@ -235,6 +242,14 @@ Failures increment `attempts` and retry until `max_attempts` (3) with exponentia
 later `drain`. Drain discovers nodes once, then runs `--workers` concurrent workers against
 them. The worker identity directory must already contain `peers.json`; use `--payload-file`
 for binary or quote-sensitive payloads.
+
+For a long-running scheduler use the coordinator, which repeats discovery and scheduling
+cycles until stopped:
+
+```powershell
+.\target\release\ocn-compute.exe coordinator --queue .\queue.json `
+  --identity-dir "$env:TEMP\ocn_identities" --interval-secs 5 --workers 2
+```
 
 ## Resource admission
 
@@ -259,6 +274,9 @@ merges the distances in order, and verifies the merged result against a full loc
 .\target\release\ocn-compute.exe shard --payload-file .\npc.json --parts 2 --identity-dir "$env:TEMP\ocn_identities"
 # OCN_SHARD_COMPLETE parts=2 nodes=2 verified_parts=2 merged_verified=true
 ```
+
+`--checkpoint .\shard-cp.json` saves every completed part; a later run with the same file
+skips those parts and reports `skipped_parts`.
 
 ## Scenarios and recorded metrics
 
