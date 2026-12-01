@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OCN Console</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #151b2e;
+    --panel-2: #1b2238;
+    --text: #e6e9f2;
+    --muted: #8f97ad;
+    --accent: #5b8cff;
+    --accent-2: #22d3a6;
+    --danger: #ff6b6b;
+    --warn: #ffb454;
+    --border: #26304a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    background: radial-gradient(1200px 600px at 10% -10%, #1b2a55 0%, transparent 60%),
+                radial-gradient(1000px 500px at 110% 10%, #173a35 0%, transparent 55%),
+                var(--bg);
+    color: var(--text); min-height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 20px 28px; border-bottom: 1px solid var(--border);
+    backdrop-filter: blur(8px); position: sticky; top: 0; background: rgba(11,16,32,.75);
+  }
+  .brand { display: flex; gap: 12px; align-items: center; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 10px;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  }
+  h1 { font-size: 18px; margin: 0; letter-spacing: .3px; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .token { display: flex; gap: 8px; align-items: center; }
+  input, textarea, select {
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 9px 11px; font: inherit; width: 100%;
+  }
+  input:focus, textarea:focus { outline: 1px solid var(--accent); }
+  button {
+    background: linear-gradient(135deg, var(--accent), #4066d8); color: white;
+    border: 0; border-radius: 8px; padding: 10px 14px; font-weight: 600; cursor: pointer;
+  }
+  button:hover { filter: brightness(1.08); }
+  button.ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+  main { padding: 24px 28px 64px; max-width: 1180px; margin: 0 auto; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
+  .card {
+    background: linear-gradient(180deg, var(--panel), var(--panel-2));
+    border: 1px solid var(--border); border-radius: 14px; padding: 18px;
+    box-shadow: 0 10px 30px rgba(0,0,0,.25);
+  }
+  .metric { font-size: 30px; font-weight: 700; margin-top: 6px; }
+  .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .8px; }
+  .row { display: flex; gap: 16px; margin-top: 20px; flex-wrap: wrap; }
+  .row > section { flex: 1 1 420px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 600; padding: 8px; border-bottom: 1px solid var(--border); }
+  td { padding: 9px 8px; border-bottom: 1px solid rgba(38,48,74,.6); }
+  .badge { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .pending { background: rgba(255,180,84,.15); color: var(--warn); }
+  .leased, .running { background: rgba(91,140,255,.15); color: var(--accent); }
+  .completed { background: rgba(34,211,166,.15); color: var(--accent-2); }
+  .failed { background: rgba(255,107,107,.15); color: var(--danger); }
+  form { display: grid; gap: 10px; margin-top: 10px; }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  .empty { color: var(--muted); padding: 14px 0; }
+  footer { color: var(--muted); font-size: 12px; text-align: center; padding: 20px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo"></div>
+    <div>
+      <h1>OpenCompute Network</h1>
+      <div class="sub">Local coordinator console</div>
+    </div>
+  </div>
+  <div class="token">
+    <input id="token" placeholder="API token" autocomplete="off" style="width:200px">
+    <button class="ghost" onclick="saveToken()">Use</button>
+  </div>
+</header>
+
+<main>
+  <div class="grid">
+    <div class="card"><div class="label">Pending tasks</div><div class="metric" id="pending">-</div></div>
+    <div class="card"><div class="label">Nodes online</div><div class="metric" id="nodes">-</div></div>
+    <div class="card"><div class="label">Tasks total</div><div class="metric" id="total">-</div></div>
+    <div class="card"><div class="label">Completed</div><div class="metric" id="done">-</div></div>
+  </div>
+
+  <div class="row">
+    <section class="card">
+      <div class="label">Tasks</div>
+      <table>
+        <thead><tr><th>Task</th><th>State</th><th>Priority</th><th>Attempts</th></tr></thead>
+        <tbody id="taskRows"><tr><td colspan="4" class="empty">No tasks yet.</td></tr></tbody>
+      </table>
+      <div class="hint" id="updated"></div>
+    </section>
+
+    <section class="card">
+      <div class="label">Submit a task</div>
+      <form onsubmit="submitTask(event)">
+        <input id="taskId" placeholder="task id (leave blank to auto)">
+        <textarea id="payload" rows="5" placeholder="payload text or npc_ai JSON"></textarea>
+        <div class="form-grid">
+          <select id="kind">
+            <option value="1">batch_hash</option>
+            <option value="16" selected>npc_ai</option>
+          </select>
+          <input id="priority" type="number" min="0" max="9" value="3" placeholder="priority">
+        </div>
+        <button type="submit">Enqueue task</button>
+      </form>
+      <div class="hint" id="message"></div>
+      <div class="label" style="margin-top:18px">Nodes</div>
+      <table>
+        <thead><tr><th>Node</th><th>Status</th><th>GPU</th></tr></thead>
+        <tbody id="nodeRows"><tr><td colspan="3" class="empty">No nodes advertised yet.</td></tr></tbody>
+      </table>
+    </section>
+  </div>
+</main>
+<footer>OCN · coordinator API must be reachable from this page's origin.</footer>
+
+<script>
+let token = localStorage.getItem("ocn_token") || "";
+document.getElementById("token").value = token;
+
+function headers() {
+  const h = { "Content-Type": "application/json" };
+  if (token) h["Authorization"] = "Bearer " + token;
+  return h;
+}
+
+function saveToken() {
+  token = document.getElementById("token").value.trim();
+  localStorage.setItem("ocn_token", token);
+  refresh();
+}
+
+function badge(state) {
+  return '<span class="badge ' + state + '">' + state + '</span>';
+}
+
+async function refresh() {
+  try {
+    const [health, tasks, nodes] = await Promise.all([
+      fetch("/health", { headers: headers() }).then(r => r.json()),
+      fetch("/tasks", { headers: headers() }).then(r => r.json()).catch(() => []),
+      fetch("/nodes", { headers: headers() }).then(r => r.json()).catch(() => [])
+    ]);
+    document.getElementById("pending").textContent = health.pending ?? "-";
+    document.getElementById("nodes").textContent = Array.isArray(nodes) ? nodes.length : "-";
+    const list = Array.isArray(tasks) ? tasks : [];
+    document.getElementById("total").textContent = list.length;
+    document.getElementById("done").textContent = list.filter(t => t.state === "completed").length;
+
+    const rows = document.getElementById("taskRows");
+    rows.innerHTML = list.length ? list.slice(-25).reverse().map(t =>
+      "<tr><td>" + t.task_id + "</td><td>" + badge(t.state) + "</td><td>" + t.priority +
+      "</td><td>" + t.attempts + "</td></tr>").join("") :
+      '<tr><td colspan="4" class="empty">No tasks yet.</td></tr>';
+
+    const nodeRows = document.getElementById("nodeRows");
+    nodeRows.innerHTML = (Array.isArray(nodes) && nodes.length) ? nodes.map(n =>
+      "<tr><td>" + n.node_id + "</td><td>" + badge(String(n.status).toLowerCase()) +
+      "</td><td>" + (n.gpu ? n.gpu : "-") + "</td></tr>").join("") :
+      '<tr><td colspan="3" class="empty">No nodes advertised yet.</td></tr>';
+
+    document.getElementById("updated").textContent = "Updated " + new Date().toLocaleTimeString();
+  } catch (error) {
+    document.getElementById("updated").textContent = "API error: " + error;
+  }
+}
+
+async function submitTask(event) {
+  event.preventDefault();
+  const message = document.getElementById("message");
+  const payload = document.getElementById("payload").value;
+  const id = document.getElementById("taskId").value.trim() ||
+    ("ui-" + Date.now().toString(36));
+  const body = {
+    task_id: id,
+    payload: payload,
+    workload_kind: parseInt(document.getElementById("kind").value, 10),
+    priority: parseInt(document.getElementById("priority").value, 10) || 0
+  };
+  try {
+    const response = await fetch("/tasks", {
+      method: "POST", headers: headers(), body: JSON.stringify(body)
+    });
+    const data = await response.json();
+    message.textContent = response.ok ? "Queued " + data.task_id : "Rejected: " + data.error;
+    refresh();
+  } catch (error) {
+    message.textContent = "Request failed: " + error;
+  }
+}
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

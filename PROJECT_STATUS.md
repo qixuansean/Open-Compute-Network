@@ -504,6 +504,16 @@ without injecting a slow executor.
 
 ## 8. Change log
 
+### 2026-12-01 — user-facing frontends
+
+- Coordinator serves an embedded browser console at `/`: dark dashboard with pending/total
+  counts, task table, node list (GPU name) and a submit form; `/nodes` returns discovered
+  nodes. Verified HTTP 200 and live node/task data.
+- `scripts/ocn-ui.ps1` (Windows, opens browser) and `scripts/ocn-ui.sh` (Linux) start the
+  coordinator and console. Windows launcher verified end to end.
+- Android UI rebuilt: card layout, live status/fingerprint, token copy, Start/Stop buttons,
+  launcher icon; installed and verified on the POCO device (`Running on port 9100`).
+
 ### 2026-12-01 — final packaging and release
 
 - Built release artifacts: Windows portable + setup zips, Android APK, Linux x86_64
@@ -925,3 +935,32 @@ Linux install) can move them to done.
 
 Android APK, WSL-as-Linux and the same-host Windows pair are tested and are not blocked on
 hardware.
+
+## 11. 未了目标 / Open goals (2026-12-01)
+
+### A. 工程未完成（不需要额外硬件）
+
+| 项 | 现状 | 下一步 |
+|---|---|---|
+| 游戏内接入（Genshin / HoYoPlay） | `GameSdk` 就绪，无引擎侧 hook | 引擎 adapter / mod |
+| MSI + 代码签名 | PowerShell 安装器 + `sign.ps1`；无证书 | WiX/Inno + Authenticode 证书 |
+| CUDA 计算后端 | 仅探测/广播；torch 为 CPU 版 | CUDA PyTorch + GPU worker |
+| 运行中任务迁移 | 分片失败重试 + fencing；无实时迁移 | checkpoint + 双写切换 |
+| 加权/拜占庭共识 | 多数票 quorum | 权重与容错模型 |
+| Mind 接入调度 | TTM 真实推理，未参与节点打分 | 特征接入 `peer_score` |
+| 自动 NAT 穿透 | 手动 `relay` | 打洞与中继自动发现 |
+| Android 客户端 UI | APK 只有服务端角色 | 任务提交/查询界面 |
+| 自动更新 | 无 | 更新源与版本检查 |
+| Linux 包管理器元数据 | tar.gz | `.deb`/`.rpm` + systemd unit |
+
+### B. 需要第二台硬件
+
+| 项 | 阻塞原因 |
+|---|---|
+| 第二台实体 Windows 验收 | 缺第二台 PC |
+| 原生 Linux 安装包验收 | 缺原生 Linux 主机/VM |
+
+### C. 已验证、待产品化
+
+三平台 9 方向矩阵、三节点分片/审计、APK 前台服务、GPU 探测、持久化 seed、checkpoint
+恢复、分片失败重试均已验证；产品化缺口集中在 A/B 两表。

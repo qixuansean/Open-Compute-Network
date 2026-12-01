@@ -1985,9 +1985,12 @@ async fn run_coordinator(args: CoordinatorArgs) -> anyhow::Result<()> {
         println!("OCN_COORDINATOR_API bind={}", bind);
         let api_queue = queue_state.clone();
         let api_path = args.queue.clone();
+        let api_registry = identity_dir.join("coordinator_nodes.json");
         let api_token = args.api_token.clone();
         tokio::spawn(async move {
-            if let Err(error) = serve_api(listener, api_queue, api_path, api_token).await {
+            if let Err(error) =
+                serve_api(listener, api_queue, api_path, api_registry, api_token).await
+            {
                 eprintln!("OCN_COORDINATOR_API_ERROR {error:#}");
             }
         });
@@ -2024,6 +2027,21 @@ async fn run_coordinator(args: CoordinatorArgs) -> anyhow::Result<()> {
                     candidates,
                     &identity_dir,
                 ));
+
+                let api_nodes: Vec<serde_json::Value> = ranked
+                    .iter()
+                    .map(|candidate| {
+                        serde_json::json!({
+                            "node_id": candidate.node_id,
+                            "status": "Online",
+                            "gpu": candidate.resources.gpu_name,
+                        })
+                    })
+                    .collect();
+                let _ = std::fs::write(
+                    identity_dir.join("coordinator_nodes.json"),
+                    serde_json::to_vec(&api_nodes).unwrap_or_default(),
+                );
                 let queue = queue_state.clone();
 
                 let mut handles = Vec::new();
@@ -2087,25 +2105,30 @@ async fn serve_api(
     listener: tokio::net::TcpListener,
     queue: std::sync::Arc<tokio::sync::Mutex<TaskQueue>>,
     path: PathBuf,
+    registry_path: PathBuf,
     token: Option<String>,
 ) -> anyhow::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         let queue = queue.clone();
         let path = path.clone();
+        let registry = registry_path.clone();
         let token = token.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle_api(stream, queue, path, token).await {
+            if let Err(error) = handle_api(stream, queue, path, registry, token).await {
                 eprintln!("OCN_COORDINATOR_API_REQUEST_ERROR {error:#}");
             }
         });
     }
 }
 
+const DASHBOARD: &str = include_str!("../dashboard.html");
+
 async fn handle_api(
     mut stream: tokio::net::TcpStream,
     queue: std::sync::Arc<tokio::sync::Mutex<TaskQueue>>,
     path: PathBuf,
+    registry_path: PathBuf,
     token: Option<String>,
 ) -> anyhow::Result<()> {
     let (method, target, headers, body) = read_http_request(&mut stream).await?;
@@ -2122,6 +2145,34 @@ async fn handle_api(
 
     let path_only = target.split('?').next().unwrap_or(&target).to_string();
     match (method.as_str(), path_only.as_str()) {
+        ("GET", "/") => respond_html(&mut stream, 200, DASHBOARD).await,
+        ("GET", "/nodes") => {
+            let text = std::fs::read_to_string(&registry_path).unwrap_or_default();
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .unwrap_or_else(|_| serde_json::json!({"nodes": {}}));
+            let mut nodes = Vec::new();
+            if let Some(array) = value.as_array() {
+                nodes = array.clone();
+            } else if let Some(map) = value.get("nodes").and_then(|nodes| nodes.as_object()) {
+                for (node_id, record) in map {
+                    let status = record
+                        .get("status")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!("Offline"));
+                    let gpu = record
+                        .get("resources")
+                        .and_then(|resources| resources.get("gpu_name"))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    nodes.push(serde_json::json!({
+                        "node_id": node_id,
+                        "status": status,
+                        "gpu": gpu,
+                    }));
+                }
+            }
+            respond(&mut stream, 200, &serde_json::to_string(&nodes)?).await
+        }
         ("GET", "/health") => {
             let queue = queue.lock().await;
             respond(
@@ -2257,8 +2308,7 @@ async fn respond(
     stream: &mut tokio::net::TcpStream,
     status: u16,
     body: &str,
-) -> anyhow::Result<()> {
-    let reason = match status {
+) -> anyhow::Result<()> {    let reason = match status {
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
@@ -2269,6 +2319,21 @@ async fn respond(
     };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn respond_html(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    body: &str,
+) -> anyhow::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;

@@ -18,6 +18,7 @@ public class OcnForegroundService extends Service {
     private static final int NOTIFICATION_ID = 1001;
     public static final int COMPUTE_PORT = 9100;
     public static final String COMPUTE_NODE_ID = "android-node-01";
+    public static final String ACTION_STOP = "org.opencompute.network.action.STOP";
 
     @Override
     public void onCreate() {
@@ -84,6 +85,10 @@ public class OcnForegroundService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         return START_STICKY;
     }
 

@@ -376,6 +376,32 @@ ocn-compute.exe game --payload-file .\npc.json --peer "node@10.0.0.5:9100@<fp>" 
 No MSI is produced: WiX/Inno are not installed in this environment. Signing is wired to
 `signtool` but no code-signing certificate is available, so released binaries are unsigned.
 
+## Frontends
+
+### Browser console (Windows / Linux)
+
+The coordinator serves a dashboard at `/` on its API bind:
+
+```powershell
+.\scripts\ocn-ui.ps1 -Token $env:OCN_PAIRING_TOKEN -Bind 127.0.0.1:9090
+# opens http://127.0.0.1:9090/
+```
+
+```bash
+OCN_PAIRING_TOKEN=... ./scripts/ocn-ui.sh
+```
+
+The console shows pending/completed counts, the task table, the discovered nodes with GPU
+names, and an enqueue form. With `--api-token` set, paste the token in the header field.
+
+### Android app
+
+The APK is a dark, card-based node console: node status and fingerprint, pairing token with
+a copy button, and Start/Stop controls. The foreground service keeps serving when the app is
+backgrounded.
+
+![Android node console](docs/android-ui.png)
+
 ## Release artifacts
 
 | File | Platform | Contents |

@@ -1,23 +1,27 @@
 package org.opencompute.network;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
-import android.view.WindowManager;
+import android.widget.Button;
 import android.widget.TextView;
 import java.io.File;
-import java.io.FileOutputStream;
-import java.io.FileWriter;
+import java.io.FileInputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.MulticastSocket;
 import java.net.NetworkInterface;
 import java.nio.ByteBuffer;
-import java.security.SecureRandom;
 import java.util.Enumeration;
+import org.json.JSONObject;
 
 public class MainActivity extends Activity {
     private static final String TAG = "OCN";
@@ -30,50 +34,101 @@ public class MainActivity extends Activity {
     private volatile boolean listening = true;
     private MulticastSocket multicastSocket;
 
+    private TextView statusText;
+    private TextView fingerprintText;
+    private TextView tokenText;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    private final Runnable refresh = new Runnable() {
+        @Override
+        public void run() {
+            updateStatus();
+            handler.postDelayed(this, 2000);
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setContentView(R.layout.activity_main);
 
-        TextView textView = new TextView(this);
-        textView.setTextSize(18);
-        textView.setPadding(32, 32, 32, 32);
+        statusText = findViewById(R.id.statusText);
+        fingerprintText = findViewById(R.id.fingerprintText);
+        tokenText = findViewById(R.id.tokenText);
 
-        try {
-            initDiscovery();
+        Button start = findViewById(R.id.startButton);
+        Button stop = findViewById(R.id.stopButton);
+        Button copy = findViewById(R.id.copyToken);
+
+        start.setOnClickListener(v -> {
             startComputeService();
+            statusText.setText("Starting…");
+            handler.postDelayed(this::updateStatus, 800);
+        });
+        stop.setOnClickListener(v -> {
+            Intent intent = new Intent(this, OcnForegroundService.class);
+            intent.setAction(OcnForegroundService.ACTION_STOP);
+            startService(intent);
+            statusText.setText("Stopped");
+            handler.postDelayed(this::updateStatus, 800);
+        });
+        copy.setOnClickListener(v -> {
+            ClipboardManager clipboard =
+                    (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            clipboard.setPrimaryClip(
+                    ClipData.newPlainText("OCN pairing token", tokenText.getText().toString()));
+            statusText.setText("Token copied");
+            handler.postDelayed(this::updateStatus, 1200);
+        });
 
-            String jniResult;
-            try {
-                jniResult = new OcnNode().stringFromJNI();
-            } catch (Throwable jniError) {
-                jniResult = "unavailable (" + jniError.getClass().getSimpleName() + ")";
+        initDiscovery();
+        startComputeService();
+        handler.post(refresh);
+    }
+
+    private void updateStatus() {
+        File statusFile = new File(getFilesDir(), "status.json");
+        File tokenFile = new File(getFilesDir(), "pairing_token.txt");
+        try {
+            if (tokenFile.isFile()) {
+                tokenText.setText(readFile(tokenFile));
             }
-
-            String storagePath = getFilesDir().getAbsolutePath();
-            String computeStatus = "foreground service started (port " + COMPUTE_PORT + ")";
-
-            String displayText = "=== OCN Android Node Native Engine ===\n\n"
-                    + "JNI Result: " + jniResult + "\n"
-                    + "Storage Dir: " + storagePath + "\n\n"
-                    + "Compute: " + computeStatus + "\n"
-                    + "Node ID: " + COMPUTE_NODE_ID + "\n"
-                    + "Port: " + COMPUTE_PORT + "\n"
-                    + "Wi-Fi IP: " + getWifiIpAddress() + "\n\n"
-                    + "Discovery: Bidirectional mDNS active.";
-            textView.setText(displayText);
-            Log.i(TAG, "OCN_COMPUTE_STATUS " + computeStatus);
-        } catch (Throwable e) {
-            Log.e(TAG, "JNI Runtime Error: " + e.getMessage(), e);
-            textView.setText("Failed to invoke OCN Core Native Method: " + e.getMessage());
+            if (statusFile.isFile()) {
+                JSONObject status = new JSONObject(readFile(statusFile));
+                boolean ok = status.optBoolean("ok", false);
+                statusText.setText(ok ? "Running on port " + status.optInt("port", COMPUTE_PORT)
+                        : "Not running");
+                if (status.has("fingerprint")) {
+                    String fingerprint = status.optString("fingerprint");
+                    String shortFingerprint = fingerprint.length() > 24
+                            ? fingerprint.substring(0, 24) + "…" : fingerprint;
+                    fingerprintText.setText("fingerprint: " + shortFingerprint);
+                }
+            } else {
+                statusText.setText("Service starting…");
+            }
+        } catch (Exception error) {
+            Log.w(TAG, "status refresh failed: " + error.getMessage());
         }
+    }
 
-        setContentView(textView);
+    private static String readFile(File file) throws Exception {
+        byte[] buffer = new byte[(int) file.length()];
+        try (FileInputStream input = new FileInputStream(file)) {
+            int offset = 0;
+            while (offset < buffer.length) {
+                int read = input.read(buffer, offset, buffer.length - offset);
+                if (read < 0) {
+                    break;
+                }
+                offset += read;
+            }
+        }
+        return new String(buffer, "UTF-8").trim();
     }
 
     private void startComputeService() {
-        android.content.Intent intent =
-                new android.content.Intent(this, OcnForegroundService.class);
+        Intent intent = new Intent(this, OcnForegroundService.class);
         if (android.os.Build.VERSION.SDK_INT >= 26) {
             startForegroundService(intent);
         } else {
@@ -81,47 +136,16 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String startComputeNode() throws Exception {
-        File identityDir = new File(getFilesDir(), "identities");
-        if (!identityDir.exists() && !identityDir.mkdirs()) {
-            return "{\"ok\":false,\"error\":\"cannot create identity dir\"}";
-        }
-        String token = loadOrCreateToken();
-        String status = OcnComputeNode.startServer(
-                identityDir.getAbsolutePath(), COMPUTE_NODE_ID, COMPUTE_PORT, token);
-        try (FileWriter writer = new FileWriter(new File(getFilesDir(), "status.json"))) {
-            writer.write(status);
-        }
-        return status;
-    }
-
-    private String loadOrCreateToken() throws Exception {
-        File tokenFile = new File(getFilesDir(), "pairing_token.txt");
-        if (tokenFile.isFile()) {
-            byte[] existing = java.nio.file.Files.readAllBytes(tokenFile.toPath());
-            return new String(existing, "UTF-8").trim();
-        }
-        byte[] random = new byte[32];
-        new SecureRandom().nextBytes(random);
-        StringBuilder builder = new StringBuilder(random.length * 2);
-        for (byte value : random) {
-            builder.append(String.format("%02x", value));
-        }
-        String token = builder.toString();
-        try (FileOutputStream output = new FileOutputStream(tokenFile)) {
-            output.write(token.getBytes("UTF-8"));
-        }
-        return token;
-    }
-
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        handler.removeCallbacksAndMessages(null);
         listening = false;
         if (multicastSocket != null) {
             try {
                 multicastSocket.close();
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
         }
         if (multicastLock != null && multicastLock.isHeld()) {
             multicastLock.release();
@@ -147,11 +171,12 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             Log.e(TAG, "Failed to get Wi-Fi IP address: " + e.getMessage());
         }
-        return "192.168.68.101"; // Fallback to detected POCO M6 wlan0 IP
+        return "192.168.68.101";
     }
 
     private void initDiscovery() {
-        WifiManager wifiManager = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        WifiManager wifiManager =
+                (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         if (wifiManager != null && wifiManager.isWifiEnabled()) {
             multicastLock = wifiManager.createMulticastLock("ocn_multicast_lock");
             multicastLock.setReferenceCounted(true);
@@ -170,8 +195,6 @@ public class MainActivity extends Activity {
             try {
                 multicastSocket = new MulticastSocket(MULTICAST_PORT);
                 InetAddress group = InetAddress.getByName(MULTICAST_GROUP);
-
-                // Find wlan0 interface and set it explicitly
                 NetworkInterface wlanIface = NetworkInterface.getByName("wlan0");
                 if (wlanIface != null) {
                     multicastSocket.setNetworkInterface(wlanIface);
@@ -183,13 +206,10 @@ public class MainActivity extends Activity {
                     DatagramPacket packet = new DatagramPacket(buf, buf.length);
                     multicastSocket.receive(packet);
                     String message = new String(packet.getData(), 0, packet.getLength(), "UTF-8");
-
                     if (message.contains("node_id")) {
-                        // Extract JSON string from raw payload if embedded
                         int jsonStart = message.indexOf("{");
                         if (jsonStart >= 0) {
-                            String jsonStr = message.substring(jsonStart);
-                            Log.i(TAG, "OCN_DISCOVERY_RECEIVED\n" + jsonStr);
+                            Log.i(TAG, "OCN_DISCOVERY_RECEIVED\n" + message.substring(jsonStart));
                         }
                     }
                 }
@@ -205,25 +225,22 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 String wifiIp = getWifiIpAddress();
-                String jsonPayload = "{\"node_id\":\"android-poco-m6\",\"node_name\":\"POCO-M6-Android-Node\",\"ip_address\":\"" + wifiIp + "\",\"listen_port\":9000,\"protocol_version\":1,\"platform_id\":\"android-arm64\"}";
-
+                String jsonPayload = "{\"node_id\":\"android-poco-m6\",\"node_name\":\"POCO-M6-Android-Node\",\"ip_address\":\""
+                        + wifiIp + "\",\"listen_port\":9000,\"protocol_version\":1,\"platform_id\":\"android-arm64\"}";
                 byte[] packet = buildMdnsAdvertisement(jsonPayload.getBytes("UTF-8"));
 
                 DatagramSocket socket = new DatagramSocket();
                 socket.setSoTimeout(5000);
-
                 DatagramPacket dp = new DatagramPacket(packet, packet.length,
                         InetAddress.getByName(MULTICAST_GROUP), MULTICAST_PORT);
-                
-                // Periodically send 3 announcements every 5 seconds
                 for (int i = 0; i < 3; i++) {
                     socket.send(dp);
-                    Log.i(TAG, "OCN_DISCOVERY_SENT: mDNS advertisement sent to " + MULTICAST_GROUP + ":" + MULTICAST_PORT + " (IP: " + wifiIp + ")");
+                    Log.i(TAG, "OCN_DISCOVERY_SENT (IP: " + wifiIp + ")");
                     Thread.sleep(5000);
                 }
                 socket.close();
             } catch (Exception e) {
-                Log.e(TAG, "Failed to send discovery advertisement: " + e.getMessage(), e);
+                Log.e(TAG, "Failed to send discovery advertisement: " + e.getMessage());
             }
         }).start();
     }
@@ -231,13 +248,11 @@ public class MainActivity extends Activity {
     private byte[] buildMdnsAdvertisement(byte[] txtData) throws Exception {
         byte[] serviceName = "_ocn._udp.local.".getBytes("UTF-8");
         ByteBuffer bb = ByteBuffer.allocate(12 + serviceName.length + 10 + txtData.length);
-
-        bb.putShort((short) 0x0100); // flags
-        bb.putShort((short) 1);      // QDCOUNT = 1
-        bb.putShort((short) 0);      // ANCOUNT = 0
-        bb.putShort((short) 0);      // NSCOUNT = 0
-        bb.putShort((short) 0);      // ARCOUNT = 0
-
+        bb.putShort((short) 0x0100);
+        bb.putShort((short) 1);
+        bb.putShort((short) 0);
+        bb.putShort((short) 0);
+        bb.putShort((short) 0);
         bb.put((byte) 4);
         bb.put("_ocn".getBytes("UTF-8"));
         bb.put((byte) 4);
@@ -245,13 +260,11 @@ public class MainActivity extends Activity {
         bb.put((byte) 5);
         bb.put("local".getBytes("UTF-8"));
         bb.put((byte) 0);
-
-        bb.putShort((short) 0x0010); // QTYPE = TXT
-        bb.putShort((short) 0x0001); // QCLASS = IN
-        bb.putInt(255);              // TTL
-        bb.putShort((short) txtData.length); // RDLENGTH
-        bb.put(txtData);            // RDATA
-
+        bb.putShort((short) 0x0010);
+        bb.putShort((short) 0x0001);
+        bb.putInt(255);
+        bb.putShort((short) txtData.length);
+        bb.put(txtData);
         return bb.array();
     }
 }
