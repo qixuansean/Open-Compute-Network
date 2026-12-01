@@ -255,6 +255,19 @@ cycles until stopped:
   --identity-dir "$env:TEMP\ocn_identities" --interval-secs 5 --workers 2
 ```
 
+Add `--api-bind 127.0.0.1:9090` (optionally `--api-token <token>`) to expose a small
+HTTP/JSON control API:
+
+| Request | Effect |
+|---|---|
+| `GET /health` | `{"ok":true,"pending":N}` |
+| `GET /tasks` | full task list |
+| `GET /tasks/<id>` | one task or 404 |
+| `POST /tasks` | enqueue `{"task_id","payload","workload_kind","priority","timeout_ms","depends_on"}` |
+
+With `--api-token`, requests must send `Authorization: Bearer <token>`. Duplicate task ids
+return 409.
+
 ## Resource admission
 
 Before executing a task the server samples the host (CPU load, RAM) and applies the

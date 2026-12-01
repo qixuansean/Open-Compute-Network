@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ocn_compute::npc_ai;
 use ocn_compute::queue::{QueuedTask, TaskQueue};
@@ -30,7 +31,7 @@ use ocn_compute::server::{TaskClient, TaskServer};
 use ocn_core::identity::{get_pairing_store, init_pairing_store, save_pairing_store, NodeIdentity};
 use ocn_core::task_wire::{error_code, read_task_frame};
 use ocn_core::{
-    open_fabric_socket, peer_score, peer_score_with, platform_id, recv_heartbeat,
+    open_fabric_socket, peer_score, peer_score_with, platform_id,
     recv_heartbeat_from, send_heartbeat, send_heartbeat_to, ConnectionState, FabricHeartbeat,
     NodeRecord, NodeRegistry, NodeStatus, QuicConnection, QuicTransport, ResourceSnapshot,
     TaskRequestFrame, TaskResultFrame, Transport, FABRIC_GROUP, FABRIC_PORT,
@@ -277,6 +278,14 @@ struct CoordinatorArgs {
     /// Seconds between scheduling cycles.
     #[arg(long, default_value_t = 5)]
     interval_secs: u64,
+
+    /// Optional HTTP API bind address, for example 127.0.0.1:9090.
+    #[arg(long)]
+    api_bind: Option<String>,
+
+    /// Optional bearer token required by the HTTP API.
+    #[arg(long)]
+    api_token: Option<String>,
 }
 
 impl CoordinatorArgs {
@@ -1786,6 +1795,28 @@ async fn run_coordinator(args: CoordinatorArgs) -> anyhow::Result<()> {
     let pairing_file = identity_dir.join("peers.json");
     init_pairing_store(&pairing_file).context("load pairing store")?;
 
+    let queue_state = std::sync::Arc::new(tokio::sync::Mutex::new(
+        TaskQueue::load(&args.queue).context("load task queue")?,
+    ));
+
+    if let Some(bind) = &args.api_bind {
+        let bind: SocketAddr = bind
+            .parse()
+            .with_context(|| format!("invalid --api-bind address '{bind}'"))?;
+        let listener = tokio::net::TcpListener::bind(bind)
+            .await
+            .with_context(|| format!("bind coordinator API on {bind}"))?;
+        println!("OCN_COORDINATOR_API bind={}", bind);
+        let api_queue = queue_state.clone();
+        let api_path = args.queue.clone();
+        let api_token = args.api_token.clone();
+        tokio::spawn(async move {
+            if let Err(error) = serve_api(listener, api_queue, api_path, api_token).await {
+                eprintln!("OCN_COORDINATOR_API_ERROR {error:#}");
+            }
+        });
+    }
+
     println!(
         "OCN_COORDINATOR_READY queue={} node_id={} interval_secs={}",
         args.queue.display(),
@@ -1816,9 +1847,7 @@ async fn run_coordinator(args: CoordinatorArgs) -> anyhow::Result<()> {
                     candidates,
                     &identity_dir,
                 ));
-                let queue = std::sync::Arc::new(tokio::sync::Mutex::new(
-                    TaskQueue::load(&args.queue).context("load task queue")?,
-                ));
+                let queue = queue_state.clone();
 
                 let mut handles = Vec::new();
                 for index in 0..args.workers.max(1) {
@@ -1852,6 +1881,222 @@ async fn run_coordinator(args: CoordinatorArgs) -> anyhow::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct ApiTaskRequest {
+    task_id: String,
+    payload: String,
+    #[serde(default = "default_workload_kind")]
+    workload_kind: u16,
+    #[serde(default)]
+    priority: u8,
+    #[serde(default = "default_task_timeout_ms")]
+    timeout_ms: u64,
+    #[serde(default)]
+    depends_on: Vec<String>,
+}
+
+fn default_workload_kind() -> u16 {
+    1
+}
+
+fn default_task_timeout_ms() -> u64 {
+    30_000
+}
+
+async fn serve_api(
+    listener: tokio::net::TcpListener,
+    queue: std::sync::Arc<tokio::sync::Mutex<TaskQueue>>,
+    path: PathBuf,
+    token: Option<String>,
+) -> anyhow::Result<()> {
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let queue = queue.clone();
+        let path = path.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            if let Err(error) = handle_api(stream, queue, path, token).await {
+                eprintln!("OCN_COORDINATOR_API_REQUEST_ERROR {error:#}");
+            }
+        });
+    }
+}
+
+async fn handle_api(
+    mut stream: tokio::net::TcpStream,
+    queue: std::sync::Arc<tokio::sync::Mutex<TaskQueue>>,
+    path: PathBuf,
+    token: Option<String>,
+) -> anyhow::Result<()> {
+    let (method, target, headers, body) = read_http_request(&mut stream).await?;
+
+    if let Some(expected) = &token {
+        let wanted = format!("Bearer {expected}");
+        let authorized = headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("authorization") && value == &wanted
+        });
+        if !authorized {
+            return respond(&mut stream, 401, "{\"ok\":false,\"error\":\"unauthorized\"}").await;
+        }
+    }
+
+    let path_only = target.split('?').next().unwrap_or(&target).to_string();
+    match (method.as_str(), path_only.as_str()) {
+        ("GET", "/health") => {
+            let queue = queue.lock().await;
+            respond(
+                &mut stream,
+                200,
+                &format!("{{\"ok\":true,\"pending\":{}}}", queue.pending_count()),
+            )
+            .await
+        }
+        ("GET", "/tasks") => {
+            let queue = queue.lock().await;
+            respond(&mut stream, 200, &serde_json::to_string(&queue.snapshot())?).await
+        }
+        ("POST", "/tasks") => {
+            let request: ApiTaskRequest = match serde_json::from_slice(&body) {
+                Ok(request) => request,
+                Err(error) => {
+                    return respond(
+                        &mut stream,
+                        400,
+                        &format!(
+                            "{{\"ok\":false,\"error\":{}}}",
+                            serde_json::to_string(&format!("bad json: {error}"))?
+                        ),
+                    )
+                    .await;
+                }
+            };
+            let mut queue = queue.lock().await;
+            let task = QueuedTask::new(
+                request.task_id.clone(),
+                request.payload.into_bytes(),
+                request.workload_kind,
+                request.priority,
+                request.timeout_ms,
+                now_ms(),
+            )
+            .with_depends_on(request.depends_on);
+            if !queue.enqueue(task) {
+                drop(queue);
+                return respond(
+                    &mut stream,
+                    409,
+                    "{\"ok\":false,\"error\":\"duplicate task id\"}",
+                )
+                .await;
+            }
+            queue.save(&path)?;
+            respond(
+                &mut stream,
+                201,
+                &format!(
+                    "{{\"ok\":true,\"task_id\":{}}}",
+                    serde_json::to_string(&request.task_id)?
+                ),
+            )
+            .await
+        }
+        _ => {
+            if let Some(task_id) = path_only.strip_prefix("/tasks/") {
+                let queue = queue.lock().await;
+                match queue.get(task_id) {
+                    Some(task) => {
+                        respond(&mut stream, 200, &serde_json::to_string(task)?).await
+                    }
+                    None => {
+                        respond(&mut stream, 404, "{\"ok\":false,\"error\":\"not found\"}").await
+                    }
+                }
+            } else {
+                respond(&mut stream, 404, "{\"ok\":false,\"error\":\"not found\"}").await
+            }
+        }
+    }
+}
+
+async fn read_http_request(
+    stream: &mut tokio::net::TcpStream,
+) -> anyhow::Result<(String, String, Vec<(String, String)>, Vec<u8>)> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            anyhow::bail!("connection closed before the request head");
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = find_bytes(&buffer, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buffer[..position]).to_string();
+            let mut body = buffer[position + 4..].to_vec();
+
+            let mut lines = head.lines();
+            let request_line = lines.next().unwrap_or_default();
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_string();
+            let target = parts.next().unwrap_or_default().to_string();
+
+            let mut headers = Vec::new();
+            let mut content_length = 0usize;
+            for line in lines {
+                if let Some((name, value)) = line.split_once(':') {
+                    let value = value.trim().to_string();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.parse().unwrap_or(0);
+                    }
+                    headers.push((name.to_string(), value));
+                }
+            }
+
+            while body.len() < content_length {
+                let read = stream.read(&mut chunk).await?;
+                if read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
+            body.truncate(content_length);
+            return Ok((method, target, headers, body));
+        }
+        if buffer.len() > 16 * 1024 {
+            anyhow::bail!("request head exceeds 16 KiB");
+        }
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+async fn respond(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    body: &str,
+) -> anyhow::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        _ => "OK",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
+    stream.flush().await?;
     Ok(())
 }
 

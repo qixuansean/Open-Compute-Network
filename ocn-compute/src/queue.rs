@@ -236,6 +236,11 @@ impl TaskQueue {
         self.tasks.iter().find(|task| task.task_id == task_id)
     }
 
+    /// Full copy of all tasks, for status APIs and reports.
+    pub fn snapshot(&self) -> Vec<QueuedTask> {
+        self.tasks.clone()
+    }
+
     pub fn pending_count(&self) -> usize {
         self.tasks
             .iter()

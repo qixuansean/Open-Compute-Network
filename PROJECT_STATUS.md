@@ -20,7 +20,7 @@ Repository: `C:\Users\qixua\Desktop\OCN`
 | MS-Node-Management | **IN PROGRESS** | Pairing persistence (`peers.json`) implemented; registry, heartbeat, resource monitor and reputation pending |
 | MS-Offloadable-Workload | **IMPLEMENTED (batch_hash, npc_ai)** | Wire v2 `task_kind`; server dispatch by workload; `npc_ai` deterministic BFS workload verified over QUIC and through the queue |
 | MS-Compute-Fabric | **IMPLEMENTED (registry/heartbeat/discovery/ranking/EWMA)** | Heartbeat, registry, offline detection, discovery, load-aware ranking, EWMA and unicast seed peers verified; preemption pending |
-| MS-Task-Queue | **IMPLEMENTED (local coordinator)** | Priority, leases with fencing generations, backoff, DAG, concurrent workers and a long-running `coordinator`; remote submit API pending |
+| MS-Task-Queue | **IMPLEMENTED (coordinator + HTTP API)** | Priority, fencing leases, backoff, DAG, concurrent workers, long-running `coordinator` and a localhost HTTP/JSON submit/status API |
 | MS-Resource-Admission | **IMPLEMENTED** | `ResourceManager` wired into `TaskServer`; over-limit tasks rejected with `RESOURCE_EXHAUSTED (11)` |
 | MS-Distributed-Shards | **IMPLEMENTED (`npc_ai`)** | Split, per-part verification, merge and checkpoint resume verified |
 | MS-Benchmarks | **IMPLEMENTED (basic)** | `bench` reports local vs remote medians; only tiny `npc_ai` payloads measured |
@@ -504,6 +504,15 @@ without injecting a slow executor.
 
 ## 8. Change log
 
+### 2026-12-01 — coordinator HTTP API and Linux CI
+
+- `coordinator --api-bind/--api-token`: HTTP/JSON control API (`/health`, `/tasks`,
+  `/tasks/<id>`, `POST /tasks`). Verified: health, 201 submit, 409 duplicate, 401 without
+  token, and the task reached `completed` through the coordinator.
+- CI now runs the workspace tests and release build on both `windows-latest` and
+  `ubuntu-latest`, giving the first automated Linux build/test signal.
+- No new dependencies: the HTTP parser is a small in-tree implementation.
+
 ### 2026-12-01 — lease fencing, discovery probe and benchmark
 
 - `TaskQueue`: `lease_generation` increments on every lease; `complete_with_generation` /
@@ -783,9 +792,9 @@ at the user's request.
    now sends a probe that lets a peer learn the prober's address and answer with unicast.
    This is best-effort: both ends must join the same multicast interface, so manual seeds
    remain the reliable path for mixed transports.
-2. **Remote queue API** — the `coordinator` owns scheduling and leases, but tasks are still
-   enqueued through a local queue file on the coordinator host; a network submit/status
-   protocol is missing.
+2. **Remote queue API hardening** — `coordinator --api-bind/--api-token` now exposes
+   `GET /health`, `GET /tasks`, `GET /tasks/<id>` and `POST /tasks`; it is plain HTTP with an
+   optional bearer token (no TLS), intended for loopback or a trusted LAN.
 3. **Generic checkpoints** — `shard --checkpoint` resumes completed `npc_ai` parts; there
    is no per-workload checkpoint trait, and `batch_hash`/future workloads cannot resume
    mid-execution.
