@@ -24,6 +24,12 @@ foreach ($name in "README.md", "LICENSE", "QUICKSTART.md") {
         Copy-Item $candidate $InstallDir -Force
     }
 }
+foreach ($name in "uninstall.ps1", "ocn-ui.ps1") {
+    $candidate = Join-Path $source $name
+    if (Test-Path $candidate) {
+        Copy-Item $candidate $InstallDir -Force
+    }
+}
 
 if ($AddToPath -ne "no") {
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -39,11 +45,11 @@ if ($AddToPath -ne "no") {
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OCN"
 New-Item -Path $uninstallKey -Force | Out-Null
 Set-ItemProperty -Path $uninstallKey -Name DisplayName -Value "OpenCompute Network Node"
-Set-ItemProperty -Path $uninstallKey -Name DisplayVersion -Value "0.1.0"
+Set-ItemProperty -Path $uninstallKey -Name DisplayVersion -Value "0.1.3"
 Set-ItemProperty -Path $uninstallKey -Name Publisher -Value "OCN contributors"
 Set-ItemProperty -Path $uninstallKey -Name InstallLocation -Value $InstallDir
 Set-ItemProperty -Path $uninstallKey -Name UninstallString `
-    -Value "powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\uninstall.ps1`""
+    -Value "powershell -NoProfile -ExecutionPolicy Bypass -File `"$InstallDir\uninstall.ps1`" -InstallDir `"$InstallDir`""
 
 Write-Host "OCN installed to $InstallDir"
 Write-Host "Try: ocn-compute probe"

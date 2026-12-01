@@ -58,7 +58,8 @@ async fn red_b3_binary_exits_nonzero_after_auth_failure() {
     std::fs::create_dir_all(&scratch).expect("create test scratch dir");
 
     let run = tokio::time::timeout(
-        Duration::from_secs(90),
+        // Five 15 s handshake timeouts plus backoff can approach 90 s on slow CI runners.
+        Duration::from_secs(240),
         tokio::process::Command::new(exe)
             .env("TEMP", &scratch)
             .env("TMP", &scratch)
